@@ -1,0 +1,52 @@
+[Unit]
+Description=Тайный Санта (Secret Santa) — Node.js сервер
+Documentation=file:/opt/santa/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=santa
+Group=santa
+WorkingDirectory=/opt/santa
+
+# Секреты и настройки — в отдельном файле, доступном только root и пользователю santa.
+EnvironmentFile=/etc/santa.env
+
+# Запускаем системным Node (>= 24). Если Node лежит в проекте, укажите полный путь.
+ExecStart=/usr/bin/node /opt/santa/server.js
+
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+# Права на создаваемые файлы (база, admin-credentials.txt) — только владельцу.
+UMask=0077
+
+# --- Базовое ужесточение (не ломает Node/V8) ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Только папка с базой доступна на запись.
+ReadWritePaths=/opt/santa/data
+
+# ВАЖНО: MemoryDenyWriteExecute НЕ включаем — сломает JIT-компиляцию V8.
+# SystemCallFilter тоже не ставим: Node активно использует сисколлы.
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=santa
+
+[Install]
+WantedBy=multi-user.target

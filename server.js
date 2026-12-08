@@ -1,0 +1,905 @@
+'use strict';
+
+const http = require('node:http');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+
+const { db, tx, nowIso, initDb, DATA_DIR } = require('./lib/db');
+const {
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  hashPassword,
+  verifyPassword,
+  randomToken,
+  hashToken,
+  sessionCookie,
+  clearSessionCookie,
+  makeInviteCode,
+} = require('./lib/auth');
+const { HttpError, sendJson, readJsonBody, parseCookies, clientIp } = require('./lib/http');
+const { getBox, getMembers, drawAssignments, tryAutoDraw, getPlainAssignments } = require('./lib/game');
+const chat = require('./lib/chat');
+
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SECURE_COOKIES = process.env.SANTA_SECURE_COOKIES === '1';
+const ALLOWED_HOSTS = (process.env.SANTA_ALLOWED_HOSTS || '')
+  .split(',')
+  .map((value) => value.trim().toLowerCase())
+  .filter(Boolean);
+
+const DUMMY = hashPassword('timing-equalizer-not-a-real-password');
+const DUMMY_SALT = DUMMY.salt;
+const DUMMY_HASH = DUMMY.hash;
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+const loginAttempts = new Map();
+
+function createLimiter({ max, windowMs }) {
+  const buckets = new Map();
+  return {
+    allow(key) {
+      const now = Date.now();
+      const record = buckets.get(key);
+      if (!record || record.resetAt <= now) {
+        buckets.set(key, { count: 1, resetAt: now + windowMs });
+        return true;
+      }
+      record.count += 1;
+      return record.count <= max;
+    },
+    reset(key) {
+      buckets.delete(key);
+    },
+    sweep() {
+      const now = Date.now();
+      for (const [key, record] of buckets) {
+        if (record.resetAt <= now) buckets.delete(key);
+      }
+    },
+  };
+}
+
+const registerLimiter = createLimiter({ max: 10, windowMs: 60 * 60 * 1000 });
+const joinLimiter = createLimiter({ max: 30, windowMs: 10 * 60 * 1000 });
+const chatLimiter = createLimiter({ max: 30, windowMs: 60 * 1000 });
+
+function assertLoginAllowed(key) {
+  const record = loginAttempts.get(key);
+  if (!record) return;
+  if (record.resetAt <= Date.now()) {
+    loginAttempts.delete(key);
+    return;
+  }
+  if (record.count >= 10) {
+    const minutes = Math.max(1, Math.ceil((record.resetAt - Date.now()) / 60000));
+    throw new HttpError(429, `Слишком много попыток входа. Попробуйте через ${minutes} мин.`);
+  }
+}
+
+function noteLoginFailure(key) {
+  const now = Date.now();
+  const record = loginAttempts.get(key);
+  if (!record || record.resetAt <= now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    record.count += 1;
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, record] of loginAttempts) {
+    if (record.resetAt <= now) loginAttempts.delete(key);
+  }
+  registerLimiter.sweep();
+  joinLimiter.sweep();
+  chatLimiter.sweep();
+}, 5 * 60 * 1000).unref();
+
+function text(value, { field = 'Поле', min = 0, max = 500 } = {}) {
+  if (typeof value !== 'string') throw new HttpError(400, `${field}: ожидается текст`);
+  const result = value.trim();
+  if (result.length < min) throw new HttpError(400, `${field}: слишком короткое значение`);
+  if (result.length > max) throw new HttpError(400, `${field}: не более ${max} символов`);
+  return result;
+}
+
+function normalizeCode(value) {
+  return String(value || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 12);
+}
+
+function currentUser(req) {
+  const cookies = parseCookies(req.headers.cookie || '');
+  const token = cookies[SESSION_COOKIE];
+  if (!token) return null;
+
+  const tokenHash = hashToken(token);
+  const row = db
+    .prepare(
+      `SELECT u.id, u.login, u.name, u.role, s.expires_at
+       FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`,
+    )
+    .get(tokenHash);
+
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+
+  req.sessionTokenHash = tokenHash;
+  return { id: row.id, login: row.login, name: row.name, role: row.role };
+}
+
+function startSession(userId, res) {
+  const token = randomToken();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  db.prepare(
+    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
+  ).run(hashToken(token), userId, expiresAt, nowIso());
+  res.setHeader('Set-Cookie', sessionCookie(token, Math.floor(SESSION_TTL_MS / 1000), { secure: SECURE_COOKIES }));
+}
+
+function requireUser(ctx) {
+  if (!ctx.user) throw new HttpError(401, 'Нужно войти в аккаунт');
+  return ctx.user;
+}
+
+function uniqueInviteCode() {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const code = makeInviteCode();
+    const exists = db.prepare('SELECT 1 FROM boxes WHERE code = ?').get(code);
+    if (!exists) return code;
+  }
+  throw new HttpError(500, 'Не удалось создать код приглашения');
+}
+
+function membership(boxId, userId) {
+  return (
+    db
+      .prepare('SELECT * FROM memberships WHERE box_id = ? AND user_id = ?')
+      .get(boxId, userId) || null
+  );
+}
+
+function summaryFromRow(row, userId) {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    code: row.code,
+    state: row.state,
+    budget: row.budget,
+    autoDraw: Boolean(row.auto_draw),
+    organizer: { id: row.organizer_id, name: row.organizer_name },
+    memberCount: row.member_count,
+    confirmedCount: row.confirmed_count,
+    wishCount: row.wish_count,
+    unread: row.unread || 0,
+    isOrganizer: row.organizer_id === userId,
+    joined: row.is_member > 0,
+    createdAt: row.created_at,
+    drawnAt: row.drawn_at,
+  };
+}
+
+function listBoxesFor(user) {
+  const rows = db
+    .prepare(
+      `SELECT b.*, u.name AS organizer_name,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id) AS member_count,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id AND m.confirmed = 1) AS confirmed_count,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id AND TRIM(m.wish) <> '') AS wish_count,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id AND m.user_id = ?) AS is_member,
+         (SELECT COUNT(*) FROM chat_messages cm
+            WHERE cm.box_id = b.id AND (cm.santa_id = ? OR cm.ward_id = ?) AND cm.sender_id <> ?
+              AND cm.id > COALESCE((
+                SELECT cr.last_read_id FROM chat_reads cr
+                WHERE cr.box_id = b.id AND cr.user_id = ? AND cr.thread_santa_id = cm.santa_id
+              ), 0)) AS unread
+       FROM boxes b JOIN users u ON u.id = b.organizer_id
+       WHERE b.organizer_id = ?
+          OR EXISTS (SELECT 1 FROM memberships m WHERE m.box_id = b.id AND m.user_id = ?)
+       ORDER BY b.created_at DESC`,
+    )
+    .all(user.id, user.id, user.id, user.id, user.id, user.id, user.id);
+  return rows.map((row) => summaryFromRow(row, user.id));
+}
+
+function boxView(boxId, user) {
+  const box = getBox(boxId);
+  if (!box) throw new HttpError(404, 'Коробка не найдена');
+
+  const myMembership = membership(boxId, user.id);
+  const isOrganizer = box.organizer_id === user.id;
+  const isAdmin = user.role === 'admin';
+  const canManage = isOrganizer || isAdmin;
+
+  if (!myMembership && !canManage) {
+    throw new HttpError(403, 'Вы не участвуете в этой коробке');
+  }
+
+  const members = getMembers(boxId);
+  const byId = new Map(members.map((member) => [member.user_id, member]));
+  const confirmedCount = members.filter((member) => member.confirmed).length;
+  const wishCount = members.filter((member) => member.wish.trim()).length;
+  const allHaveWishes = members.length > 0 && wishCount === members.length;
+  const allConfirmed = allHaveWishes && confirmedCount === members.length;
+  const canDraw =
+    canManage && box.state === 'collecting' && members.length >= 2 && allHaveWishes;
+
+  let drawBlockReason = '';
+  if (box.state !== 'collecting') drawBlockReason = 'Жеребьёвка уже проведена';
+  else if (members.length < 2) drawBlockReason = 'Нужно минимум два участника';
+  else if (!allHaveWishes) drawBlockReason = 'Не все участники указали желания';
+
+  let assigned = null;
+  if (box.state === 'drawn' && myMembership && myMembership.assigned_to) {
+    const ward = byId.get(myMembership.assigned_to);
+    if (ward) assigned = { id: ward.user_id, name: ward.name, wish: ward.wish };
+  }
+
+  return {
+    box: {
+      id: box.id,
+      name: box.name,
+      description: box.description,
+      code: box.code,
+      state: box.state,
+      budget: box.budget,
+      autoDraw: Boolean(box.auto_draw),
+      organizer: { id: box.organizer_id, name: box.organizer_name },
+      memberCount: members.length,
+      confirmedCount,
+      wishCount,
+      allConfirmed,
+      canDraw,
+      drawBlockReason,
+      isOrganizer,
+      isAdmin,
+      canManage,
+      createdAt: box.created_at,
+      drawnAt: box.drawn_at,
+    },
+    me: {
+      joined: Boolean(myMembership),
+      wish: myMembership ? myMembership.wish : '',
+      confirmed: Boolean(myMembership && myMembership.confirmed),
+      assigned,
+      chats: myMembership ? chat.listChats(boxId, user.id) : [],
+    },
+    members: members.map((member) => ({
+      id: member.user_id,
+      name: member.name,
+      confirmed: Boolean(member.confirmed),
+      hasWish: Boolean(member.wish.trim()),
+      isOrganizer: member.user_id === box.organizer_id,
+      joinedAt: member.joined_at,
+    })),
+    assignments: canManage && box.state === 'drawn' ? getPlainAssignments(boxId) : null,
+  };
+}
+
+function requireManager(boxId, user) {
+  const box = getBox(boxId);
+  if (!box) throw new HttpError(404, 'Коробка не найдена');
+  if (box.organizer_id !== user.id && user.role !== 'admin') {
+    throw new HttpError(403, 'Это действие доступно только организатору коробки');
+  }
+  return box;
+}
+
+/* ------------------------------------------------------------------ */
+/* API handlers                                                       */
+/* ------------------------------------------------------------------ */
+
+async function register(ctx) {
+  if (!registerLimiter.allow(clientIp(ctx.req))) {
+    throw new HttpError(429, 'Слишком много регистраций с этого адреса. Попробуйте позже.');
+  }
+
+  const login = text(ctx.body.login, { field: 'Логин', min: 3, max: 32 });
+  if (!/^[a-zA-Z0-9_.-]+$/.test(login)) {
+    throw new HttpError(400, 'Логин может содержать только латинские буквы, цифры, точку, дефис и подчёркивание');
+  }
+  const name = text(ctx.body.name, { field: 'Имя', min: 1, max: 40 });
+  const password = typeof ctx.body.password === 'string' ? ctx.body.password : '';
+  if (password.length < 6) throw new HttpError(400, 'Пароль должен быть не короче 6 символов');
+  if (password.length > 200) throw new HttpError(400, 'Пароль слишком длинный');
+
+  const exists = db.prepare('SELECT 1 FROM users WHERE login = ?').get(login);
+  if (exists) throw new HttpError(409, 'Этот логин уже занят');
+
+  const { salt, hash } = hashPassword(password);
+  const createdAt = nowIso();
+  const info = db
+    .prepare(
+      `INSERT INTO users (login, name, password_hash, salt, role, created_at)
+       VALUES (?, ?, ?, ?, 'user', ?)`,
+    )
+    .run(login, name, hash, salt, createdAt);
+
+  const user = { id: Number(info.lastInsertRowid), login, name, role: 'user' };
+  startSession(user.id, ctx.res);
+  sendJson(ctx.res, 201, { user });
+}
+
+async function login(ctx) {
+  const loginName = text(ctx.body.login, { field: 'Логин', min: 1, max: 32 });
+  const password = typeof ctx.body.password === 'string' ? ctx.body.password : '';
+  const key = `${clientIp(ctx.req)}|${loginName.toLowerCase()}`;
+  assertLoginAllowed(key);
+
+  const row = db
+    .prepare('SELECT id, login, name, role, password_hash, salt FROM users WHERE login = ?')
+    .get(loginName);
+
+  // Сравнение с «пустышкой» выравнивает время ответа: нельзя понять, существует ли логин.
+  const passwordOk = row
+    ? verifyPassword(password, row.salt, row.password_hash)
+    : (verifyPassword(password, DUMMY_SALT, DUMMY_HASH), false);
+
+  if (!row || !passwordOk) {
+    noteLoginFailure(key);
+    throw new HttpError(401, 'Неверный логин или пароль');
+  }
+
+  loginAttempts.delete(key);
+  const user = { id: row.id, login: row.login, name: row.name, role: row.role };
+  startSession(user.id, ctx.res);
+  sendJson(ctx.res, 200, { user });
+}
+
+async function logout(ctx) {
+  if (ctx.req.sessionTokenHash) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(ctx.req.sessionTokenHash);
+  }
+  ctx.res.setHeader('Set-Cookie', clearSessionCookie({ secure: SECURE_COOKIES }));
+  sendJson(ctx.res, 200, { ok: true });
+}
+
+async function me(ctx) {
+  sendJson(ctx.res, 200, { user: ctx.user });
+}
+
+async function getBoxes(ctx) {
+  const user = requireUser(ctx);
+  sendJson(ctx.res, 200, { boxes: listBoxesFor(user) });
+}
+
+async function createBox(ctx) {
+  const user = requireUser(ctx);
+  const name = text(ctx.body.name, { field: 'Название коробки', min: 1, max: 60 });
+  const description = text(ctx.body.description || '', {
+    field: 'Описание',
+    min: 0,
+    max: 300,
+  });
+  const budget = text(ctx.body.budget || '', { field: 'Бюджет', min: 0, max: 60 });
+  const autoDraw = ctx.body.autoDraw === undefined ? true : Boolean(ctx.body.autoDraw);
+  const code = uniqueInviteCode();
+  const createdAt = nowIso();
+
+  const boxId = tx(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO boxes (name, description, code, organizer_id, state, budget, auto_draw, created_at)
+         VALUES (?, ?, ?, ?, 'collecting', ?, ?, ?)`,
+      )
+      .run(name, description, code, user.id, budget, autoDraw ? 1 : 0, createdAt);
+    const id = Number(info.lastInsertRowid);
+    db.prepare(
+      'INSERT INTO memberships (box_id, user_id, wish, confirmed, joined_at) VALUES (?, ?, ?, 0, ?)',
+    ).run(id, user.id, '', createdAt);
+    return id;
+  });
+
+  sendJson(ctx.res, 201, boxView(boxId, user));
+}
+
+async function joinBox(ctx) {
+  const user = requireUser(ctx);
+  if (!joinLimiter.allow(clientIp(ctx.req))) {
+    throw new HttpError(429, 'Слишком много попыток ввода кода. Попробуйте позже.');
+  }
+
+  const code = normalizeCode(ctx.body.code);
+  if (code.length < 4) throw new HttpError(400, 'Введите код приглашения');
+
+  const box = db.prepare('SELECT * FROM boxes WHERE code = ?').get(code);
+  if (!box) throw new HttpError(404, 'Коробка с таким кодом не найдена');
+
+  const existing = membership(box.id, user.id);
+  if (existing) {
+    sendJson(ctx.res, 200, boxView(box.id, user));
+    return;
+  }
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'В этой коробке уже прошла жеребьёвка, присоединиться нельзя');
+  }
+
+  const count = db
+    .prepare('SELECT COUNT(*) AS n FROM memberships WHERE box_id = ?')
+    .get(box.id).n;
+  if (count >= 100) throw new HttpError(409, 'В коробке уже максимум участников');
+
+  db.prepare(
+    'INSERT INTO memberships (box_id, user_id, wish, confirmed, joined_at) VALUES (?, ?, ?, 0, ?)',
+  ).run(box.id, user.id, '', nowIso());
+
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function showBox(ctx) {
+  const user = requireUser(ctx);
+  sendJson(ctx.res, 200, boxView(ctx.params.id, user));
+}
+
+async function updateBox(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+
+  const updates = [];
+  const values = [];
+
+  if (ctx.body.name !== undefined) {
+    updates.push('name = ?');
+    values.push(text(ctx.body.name, { field: 'Название коробки', min: 1, max: 60 }));
+  }
+  if (ctx.body.description !== undefined) {
+    updates.push('description = ?');
+    values.push(
+      text(ctx.body.description, { field: 'Описание', min: 0, max: 300 }),
+    );
+  }
+  if (ctx.body.budget !== undefined) {
+    updates.push('budget = ?');
+    values.push(text(ctx.body.budget, { field: 'Бюджет', min: 0, max: 60 }));
+  }
+  if (ctx.body.autoDraw !== undefined) {
+    updates.push('auto_draw = ?');
+    values.push(ctx.body.autoDraw ? 1 : 0);
+  }
+  if (updates.length === 0) throw new HttpError(400, 'Нет полей для обновления');
+
+  values.push(box.id);
+  db.prepare(`UPDATE boxes SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function deleteBox(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  db.prepare('DELETE FROM boxes WHERE id = ?').run(box.id);
+  sendJson(ctx.res, 200, { ok: true });
+}
+
+async function saveWish(ctx) {
+  const user = requireUser(ctx);
+  const box = getBox(ctx.params.id);
+  if (!box) throw new HttpError(404, 'Коробка не найдена');
+  const member = membership(box.id, user.id);
+  if (!member) throw new HttpError(403, 'Вы не участвуете в этой коробке');
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'Жеребьёвка уже прошла — желание изменить нельзя');
+  }
+
+  const wish = text(ctx.body.wish, { field: 'Желание', min: 0, max: 1000 });
+  db.prepare(
+    'UPDATE memberships SET wish = ?, confirmed = 0 WHERE box_id = ? AND user_id = ?',
+  ).run(wish, box.id, user.id);
+
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function confirmWish(ctx) {
+  const user = requireUser(ctx);
+  const box = getBox(ctx.params.id);
+  if (!box) throw new HttpError(404, 'Коробка не найдена');
+  const member = membership(box.id, user.id);
+  if (!member) throw new HttpError(403, 'Вы не участвуете в этой коробке');
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'Жеребьёвка уже прошла');
+  }
+
+  if (ctx.body.wish !== undefined) {
+    const wish = text(ctx.body.wish, { field: 'Желание', min: 0, max: 1000 });
+    if (!wish) throw new HttpError(400, 'Сначала напишите, что хотите получить в подарок');
+    db.prepare('UPDATE memberships SET wish = ?, confirmed = 0 WHERE box_id = ? AND user_id = ?').run(
+      wish,
+      box.id,
+      user.id,
+    );
+  }
+
+  const fresh = membership(box.id, user.id);
+  if (!fresh || !fresh.wish.trim()) {
+    throw new HttpError(400, 'Сначала напишите, что хотите получить в подарок');
+  }
+
+  db.prepare('UPDATE memberships SET confirmed = 1 WHERE box_id = ? AND user_id = ?').run(
+    box.id,
+    user.id,
+  );
+
+  const autoDrawn = tryAutoDraw(box.id);
+  sendJson(ctx.res, 200, { ...boxView(box.id, user), autoDrawn });
+}
+
+async function draw(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  drawAssignments(box.id);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function leaveBox(ctx) {
+  const user = requireUser(ctx);
+  const box = getBox(ctx.params.id);
+  if (!box) throw new HttpError(404, 'Коробка не найдена');
+  if (box.organizer_id === user.id) {
+    throw new HttpError(409, 'Организатор не может покинуть коробку — её можно только удалить');
+  }
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'После жеребьёвки покинуть коробку нельзя');
+  }
+  const member = membership(box.id, user.id);
+  if (!member) throw new HttpError(404, 'Вы не участник этой коробки');
+  db.prepare('DELETE FROM memberships WHERE box_id = ? AND user_id = ?').run(box.id, user.id);
+  sendJson(ctx.res, 200, { ok: true });
+}
+
+async function removeMember(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'После жеребьёвки нельзя менять состав участников');
+  }
+  const targetId = Number(ctx.params.userId);
+  const member = membership(box.id, targetId);
+  if (!member) throw new HttpError(404, 'Участник не найден');
+  if (targetId === box.organizer_id) {
+    throw new HttpError(409, 'Нельзя исключить организатора коробки');
+  }
+  db.prepare('DELETE FROM memberships WHERE box_id = ? AND user_id = ?').run(box.id, targetId);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function regenerateCode(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  const code = uniqueInviteCode();
+  db.prepare('UPDATE boxes SET code = ? WHERE id = ?').run(code, box.id);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function listChat(ctx) {
+  const user = requireUser(ctx);
+  const role = String(ctx.url.searchParams.get('as') || 'ward');
+  const after = Number(ctx.url.searchParams.get('after') || 0) || 0;
+
+  const thread = chat.threadFor(ctx.params.id, user.id, role);
+  const messages = chat.listMessages(thread, user.id, after);
+  chat.markRead(thread, user.id, chat.latestMessageId(thread));
+
+  const chats = chat.listChats(ctx.params.id, user.id);
+  const current = chats.find((item) => item.role === role) || null;
+
+  sendJson(ctx.res, 200, {
+    role,
+    messages,
+    counterpart: {
+      anonymous: role === 'ward',
+      name: role === 'ward' ? null : (current ? current.counterpartName : null),
+    },
+    chats,
+  });
+}
+
+async function sendChat(ctx) {
+  const user = requireUser(ctx);
+  if (!chatLimiter.allow(String(user.id))) {
+    throw new HttpError(429, 'Слишком много сообщений. Подождите минуту.');
+  }
+
+  const role = String(ctx.body.as || 'ward');
+  const thread = chat.threadFor(ctx.params.id, user.id, role);
+  const message = chat.sendMessage(thread, user.id, ctx.body.body);
+
+  sendJson(ctx.res, 201, {
+    message,
+    chats: chat.listChats(ctx.params.id, user.id),
+  });
+}
+
+async function adminOverview(ctx) {
+  const user = requireUser(ctx);
+  if (user.role !== 'admin') throw new HttpError(403, 'Доступно только администратору');
+
+  const boxes = db
+    .prepare(
+      `SELECT b.*, u.name AS organizer_name,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id) AS member_count,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id AND m.confirmed = 1) AS confirmed_count,
+         (SELECT COUNT(*) FROM memberships m WHERE m.box_id = b.id AND TRIM(m.wish) <> '') AS wish_count,
+         1 AS is_member
+       FROM boxes b JOIN users u ON u.id = b.organizer_id
+       ORDER BY b.created_at DESC`,
+    )
+    .all();
+
+  const stats = {
+    users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
+    boxes: boxes.length,
+    drawn: boxes.filter((box) => box.state === 'drawn').length,
+    participants: db.prepare('SELECT COUNT(*) AS n FROM memberships').get().n,
+  };
+
+  sendJson(ctx.res, 200, {
+    boxes: boxes.map((row) => summaryFromRow(row, user.id)),
+    stats,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* router                                                             */
+/* ------------------------------------------------------------------ */
+
+const routes = [
+  { method: 'POST', pattern: /^\/api\/register$/, handler: register },
+  { method: 'POST', pattern: /^\/api\/login$/, handler: login },
+  { method: 'POST', pattern: /^\/api\/logout$/, handler: logout },
+  { method: 'GET', pattern: /^\/api\/me$/, handler: me },
+  { method: 'GET', pattern: /^\/api\/boxes$/, handler: getBoxes },
+  { method: 'POST', pattern: /^\/api\/boxes$/, handler: createBox },
+  { method: 'POST', pattern: /^\/api\/boxes\/join$/, handler: joinBox },
+  { method: 'GET', pattern: /^\/api\/boxes\/(?<id>\d+)$/, handler: showBox },
+  { method: 'PATCH', pattern: /^\/api\/boxes\/(?<id>\d+)$/, handler: updateBox },
+  { method: 'DELETE', pattern: /^\/api\/boxes\/(?<id>\d+)$/, handler: deleteBox },
+  { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/wish$/, handler: saveWish },
+  { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/confirm$/, handler: confirmWish },
+  { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/draw$/, handler: draw },
+  { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/leave$/, handler: leaveBox },
+  {
+    method: 'DELETE',
+    pattern: /^\/api\/boxes\/(?<id>\d+)\/members\/(?<userId>\d+)$/,
+    handler: removeMember,
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/boxes\/(?<id>\d+)\/regenerate-code$/,
+    handler: regenerateCode,
+  },
+  { method: 'GET', pattern: /^\/api\/boxes\/(?<id>\d+)\/chat$/, handler: listChat },
+  { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/chat$/, handler: sendChat },
+  { method: 'GET', pattern: /^\/api\/admin\/overview$/, handler: adminOverview },
+];
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function securityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+  );
+}
+
+function checkSameOrigin(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site && site === 'cross-site') {
+    throw new HttpError(403, 'Запрос отклонён (cross-site)');
+  }
+  const origin = req.headers.origin;
+  if (!origin) return;
+  let originHost;
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    throw new HttpError(403, 'Некорректный Origin');
+  }
+  if (originHost !== req.headers.host) {
+    throw new HttpError(403, 'Запрос отклонён (origin mismatch)');
+  }
+}
+
+/**
+ * Необязательный список разрешённых хостов (SANTA_ALLOWED_HOSTS=localhost,192.168.1.5).
+ * Защищает от DNS-rebinding, когда приложение доступно по сети.
+ */
+function checkHost(req) {
+  if (ALLOWED_HOSTS.length === 0) return;
+  const host = String(req.headers.host || '')
+    .toLowerCase()
+    .replace(/:\d+$/, '');
+  if (!ALLOWED_HOSTS.includes(host)) {
+    throw new HttpError(403, 'Хост не разрешён');
+  }
+}
+
+async function handleApi(req, res, url) {
+  const route = routes.find(
+    (candidate) => candidate.method === req.method && candidate.pattern.test(url.pathname),
+  );
+  if (!route) throw new HttpError(404, 'Метод API не найден');
+
+  if (req.method !== 'GET') checkSameOrigin(req);
+
+  const match = url.pathname.match(route.pattern);
+  const params = match && match.groups ? match.groups : {};
+
+  let body = {};
+  if (req.method !== 'GET') {
+    const contentType = req.headers['content-type'] || '';
+    const length = Number(req.headers['content-length'] || 0);
+    const hasBody = length > 0 || Boolean(req.headers['transfer-encoding']);
+    if (hasBody) {
+      if (!contentType.includes('application/json')) {
+        throw new HttpError(415, 'Ожидается Content-Type: application/json');
+      }
+      body = await readJsonBody(req);
+    }
+  }
+
+  const ctx = {
+    req,
+    res,
+    url,
+    params: { ...params, id: params.id ? Number(params.id) : undefined },
+    body,
+    user: currentUser(req),
+  };
+
+  await route.handler(ctx);
+}
+
+async function serveStatic(req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'Метод не поддерживается');
+  }
+
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    throw new HttpError(400, 'Некорректный путь');
+  }
+
+  if (pathname === '/') pathname = '/index.html';
+
+  const resolved = path.resolve(PUBLIC_DIR, `.${pathname}`);
+  if (!resolved.startsWith(PUBLIC_DIR + path.sep) && resolved !== PUBLIC_DIR) {
+    throw new HttpError(403, 'Доступ запрещён');
+  }
+
+  let filePath = resolved;
+  let content;
+  try {
+    content = await fsp.readFile(filePath);
+  } catch {
+    if (path.extname(pathname)) throw new HttpError(404, 'Файл не найден');
+    filePath = path.join(PUBLIC_DIR, 'index.html');
+    content = await fsp.readFile(filePath);
+  }
+
+  const type = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+  res.writeHead(200, {
+    'Content-Type': type,
+    'Content-Length': content.length,
+    'Cache-Control': 'no-cache',
+  });
+  if (req.method === 'HEAD') res.end();
+  else res.end(content);
+}
+
+const server = http.createServer(async (req, res) => {
+  securityHeaders(res);
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  try {
+    checkHost(req);
+    if (url.pathname.startsWith('/api/')) {
+      await handleApi(req, res, url);
+    } else {
+      await serveStatic(req, res, url);
+    }
+  } catch (error) {
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    if (error instanceof HttpError) {
+      sendJson(res, error.status, { error: error.message });
+      return;
+    }
+    console.error('[server]', error);
+    sendJson(res, 500, { error: 'Внутренняя ошибка сервера' });
+  }
+});
+
+const { admin } = initDb();
+
+setInterval(() => {
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso());
+}, 60 * 60 * 1000).unref();
+
+function lanAddresses() {
+  const result = [];
+  try {
+    for (const addresses of Object.values(os.networkInterfaces())) {
+      for (const address of addresses || []) {
+        if (address.family === 'IPv4' && !address.internal) result.push(address.address);
+      }
+    }
+  } catch {
+    // some environments (restricted containers/namespaces) may not allow interface enumeration
+  }
+  return result;
+}
+
+server.on('error', (error) => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`Порт ${PORT} уже занят. Задайте другой: set PORT=3001 && start.cmd`);
+  } else {
+    console.error(error);
+  }
+  process.exit(1);
+});
+
+server.listen(PORT, HOST, () => {
+  console.log('');
+  console.log('  ❄  Тайный Санта — сервер запущен');
+  console.log(`  Локально:  http://localhost:${PORT}`);
+  for (const address of lanAddresses()) {
+    console.log(`  В сети:    http://${address}:${PORT}`);
+  }
+  console.log(`  База:      ${path.join(DATA_DIR, 'santa.db')}`);
+  if (admin) {
+    console.log('');
+    console.log('  🎅 Создана админская учётная запись:');
+    console.log(`     логин:  ${admin.login}`);
+    console.log(`     пароль: ${admin.password}`);
+    console.log(`     файл:   ${admin.credentialsPath}`);
+  }
+  console.log('');
+});
+
+function shutdown() {
+  server.close(() => {
+    try {
+      db.close();
+    } catch {
+      /* ignore */
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

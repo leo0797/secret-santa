@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Тайный Санта — новогодний обмен подарками</title>
+    <meta
+      name="description"
+      content="Тайный Санта для коллег и друзей: отдельные коробки для каждой компании, желания и автоматическая жеребьёвка."
+    />
+    <meta name="theme-color" content="#0a1128" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%81%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Marck+Script&family=Montserrat:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="scene" aria-hidden="true">
+      <div class="aurora aurora-one"></div>
+      <div class="aurora aurora-two"></div>
+      <div class="stars" id="stars"></div>
+      <canvas id="snow"></canvas>
+    </div>
+    <canvas id="confetti" class="confetti-canvas" aria-hidden="true"></canvas>
+
+    <header class="topbar" id="topbar" hidden>
+      <a class="brand" href="#/">
+        <span class="brand-mark" aria-hidden="true">🎁</span>
+        <span class="brand-text">Тайный <em>Санта</em></span>
+      </a>
+      <nav class="nav" id="nav">
+        <a href="#/" class="nav-link" data-nav="dashboard">Мои коробки</a>
+        <a href="#/admin" class="nav-link" data-nav="admin" id="nav-admin" hidden>Админ-панель</a>
+      </nav>
+      <div class="user-box">
+        <span class="admin-badge" id="admin-badge" hidden>🛡️ Админ</span>
+        <span class="user-avatar" id="user-avatar">?</span>
+        <span class="user-name" id="user-name"></span>
+        <button class="icon-btn" id="btn-logout" title="Выйти" aria-label="Выйти">⏻</button>
+      </div>
+    </header>
+
+    <main id="app" class="app"></main>
+
+    <footer class="footer" id="footer">
+      <span>❄ Тайный Санта</span>
+      <span class="footer-dot">•</span>
+      <span>Сделано с любовью к Новому году</span>
+    </footer>
+
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+    <div id="modal-root"></div>
+
+    <noscript>
+      <div class="noscript">Для работы Тайного Санты включите JavaScript.</div>
+    </noscript>
+
+    <script src="app.js"></script>
+  </body>
+</html>

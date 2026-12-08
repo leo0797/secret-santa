@@ -6,9 +6,10 @@
 #
 # Что делает:
 #   1. ставит базовые пакеты и Docker Engine + compose (если их нет);
-#   2. спрашивает домен, порт и данные администратора;
+#   2. спрашивает домен, веб-сервер (nginx + Let's Encrypt или Caddy с авто-HTTPS),
+#      порт и данные администратора;
 #   3. скачивает исходники и собирает контейнер;
-#   4. при наличии домена настраивает nginx и HTTPS (Let's Encrypt);
+#   4. настраивает выбранный веб-сервер и HTTPS;
 #   5. запускает сайт и печатает адрес.
 #
 # Полезные флаги: --help
@@ -40,10 +41,13 @@ ENV_DOMAIN="${SANTA_DOMAIN:-}"
 ENV_EMAIL="${SANTA_EMAIL:-}"
 ENV_LOGIN="${SANTA_ADMIN_LOGIN:-}"
 ENV_PASS="${SANTA_ADMIN_PASSWORD:-}"
+ENV_WEB="${SANTA_WEBSERVER:-}"
+ENV_NO_NGINX="${SANTA_NO_NGINX:-0}"
+ENV_NO_TLS="${SANTA_NO_TLS:-0}"
 
 # ---------- аргументы ----------
 ARG_DIR=""; ARG_SOURCE=""; ARG_PORT=""; ARG_DOMAIN=""; ARG_EMAIL=""
-ARG_LOGIN=""; ARG_PASS=""
+ARG_LOGIN=""; ARG_PASS=""; ARG_WEB=""
 ARG_NO_NGINX=0; ARG_NO_TLS=0
 ASSUME_YES="${SANTA_YES:-0}"
 DRY_RUN=0
@@ -61,21 +65,27 @@ usage() {
 Флаги:
   -d, --domain ДОМЕН      домен сайта (например santa.example.com).
                           Пусто — без HTTPS, доступ по IP:порт.
-      --email EMAIL        e-mail для Let's Encrypt.
+      --email EMAIL        e-mail для Let's Encrypt (только nginx).
+      --webserver ИМЯ      nginx (по умолчанию), caddy или none.
+                           nginx — сертификат через Let's Encrypt;
+                           caddy — автоматический HTTPS, e-mail не нужен;
+                           none  — без прокси, порт публикуется напрямую.
+      --caddy              то же, что --webserver caddy.
+      --nginx              то же, что --webserver nginx.
   -p, --port ПОРТ          порт на хосте (по умолчанию 3000).
       --admin-login ЛОГИН  логин администратора (по умолчанию admin).
       --admin-password ПАР  пароль администратора (иначе спросим/сгенерируем).
       --dir КАТАЛОГ        каталог установки (по умолчанию /opt/santa).
       --source КАТАЛОГ     взять исходники из локального каталога (для разработки).
-      --no-nginx           не настраивать nginx, публиковать порт напрямую.
-      --no-tls             настроить nginx, но без HTTPS.
+      --no-nginx           без прокси, публиковать порт напрямую (= --webserver none).
+      --no-tls             без HTTPS (для nginx — только HTTP; для caddy — HTTP вместо авто-HTTPS).
       --reconfigure        переспросить настройки, даже если уже установлено.
   -y, --yes                не задавать вопросов, использовать значения по умолчанию.
       --dry-run            показать, что будет сделано, ничего не меняя.
   -h, --help               эта справка.
 
 Переменные окружения (альтернатива флагам):
-  SANTA_DIR, SANTA_PORT, SANTA_DOMAIN, SANTA_EMAIL,
+  SANTA_DIR, SANTA_PORT, SANTA_DOMAIN, SANTA_EMAIL, SANTA_WEBSERVER,
   SANTA_ADMIN_LOGIN, SANTA_ADMIN_PASSWORD, SANTA_NO_NGINX,
   SANTA_NO_TLS, SANTA_YES, SANTA_SOURCE_DIR
 EOF
@@ -85,6 +95,9 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -d|--domain)        ARG_DOMAIN="${2:?--domain требует значение}"; shift 2 ;;
     --email)            ARG_EMAIL="${2:?--email требует значение}"; shift 2 ;;
+    --webserver|--proxy) ARG_WEB="${2:?--webserver требует значение}"; shift 2 ;;
+    --caddy)            ARG_WEB=caddy; shift ;;
+    --nginx)            ARG_WEB=nginx; shift ;;
     -p|--port)          ARG_PORT="${2:?--port требует значение}"; shift 2 ;;
     --admin-login)      ARG_LOGIN="${2:?--admin-login требует значение}"; shift 2 ;;
     --admin-password)   ARG_PASS="${2:?--admin-password требует значение}"; shift 2 ;;
@@ -233,16 +246,32 @@ ensure_docker() {
 
 # ---------- конфигурация ----------
 STATE_FILE=""
+normalize_webserver() {
+  case "${1,,}" in
+    nginx)             printf 'nginx' ;;
+    caddy)             printf 'caddy' ;;
+    none|no|off|нет|-) printf 'none' ;;
+    *)                 return 1 ;;
+  esac
+}
+
 resolve_config() {
   STATE_FILE="$INSTALL_DIR/.santa-install"
 
+  WEB_SERVER="nginx"
   if [ -f "$STATE_FILE" ]; then
     DOMAIN="$(sed -n 's/^DOMAIN=//p' "$STATE_FILE" | tail -n 1)"
     HOST_PORT="$(sed -n 's/^PORT=//p' "$STATE_FILE" | tail -n 1)"
     EMAIL="$(sed -n 's/^EMAIL=//p' "$STATE_FILE" | tail -n 1)"
-    WANT_NGINX="$(sed -n 's/^NGINX=//p' "$STATE_FILE" | tail -n 1)"
+    WEB_SERVER="$(sed -n 's/^PROXY=//p' "$STATE_FILE" | tail -n 1)"
+    if [ -z "$WEB_SERVER" ]; then
+      # совместимость со старым форматом: NGINX=0/1
+      local legacy_nginx
+      legacy_nginx="$(sed -n 's/^NGINX=//p' "$STATE_FILE" | tail -n 1)"
+      if [ "$legacy_nginx" = 0 ]; then WEB_SERVER=none; else WEB_SERVER=nginx; fi
+    fi
     WANT_TLS="$(sed -n 's/^TLS=//p' "$STATE_FILE" | tail -n 1)"
-    : "${WANT_NGINX:=1}" "${WANT_TLS:=1}"
+    : "${WANT_TLS:=1}"
     if [ -f "$INSTALL_DIR/.env" ]; then
       ADMIN_PASSWORD="$(sed -n 's/^SANTA_ADMIN_PASSWORD="\(.*\)"$/\1/p' "$INSTALL_DIR/.env" | tail -n 1)"
     fi
@@ -250,7 +279,6 @@ resolve_config() {
       info "Найден существующий конфиг — обновляю установку (--reconfigure чтобы изменить настройки)"
     fi
   else
-    WANT_NGINX=1
     WANT_TLS=1
   fi
 
@@ -260,8 +288,23 @@ resolve_config() {
   EMAIL="${ARG_EMAIL:-${ENV_EMAIL:-${EMAIL:-}}}"
   ADMIN_LOGIN="${ARG_LOGIN:-${ENV_LOGIN:-admin}}"
   ADMIN_PASSWORD="${ARG_PASS:-${ENV_PASS:-${ADMIN_PASSWORD:-}}}"
-  if [ "$ARG_NO_NGINX" = 1 ]; then WANT_NGINX=0; fi
-  if [ "$ARG_NO_TLS" = 1 ]; then WANT_TLS=0; fi
+
+  if [ -n "$ARG_WEB" ]; then
+    WEB_SERVER="$(normalize_webserver "$ARG_WEB")" \
+      || die "Неизвестный веб-сервер: $ARG_WEB (доступны nginx, caddy, none)"
+  elif [ -n "$ENV_WEB" ]; then
+    WEB_SERVER="$(normalize_webserver "$ENV_WEB")" \
+      || die "Неизвестный SANTA_WEBSERVER: $ENV_WEB (доступны nginx, caddy, none)"
+  fi
+  if [ "$ARG_NO_NGINX" = 1 ] || [ "$ENV_NO_NGINX" = 1 ]; then WEB_SERVER=none; fi
+  if [ "$ARG_NO_TLS" = 1 ] || [ "$ENV_NO_TLS" = 1 ]; then WANT_TLS=0; fi
+
+  # явный выбор прокси или --reconfigure снова включает HTTPS (если не указан --no-tls)
+  if [ "$RECONFIGURE" = 1 ] || [ -n "$ARG_WEB" ] || [ -n "$ENV_WEB" ]; then
+    if [ "$ARG_NO_TLS" != 1 ] && [ "$ENV_NO_TLS" != 1 ] && [ "$WEB_SERVER" != none ]; then
+      WANT_TLS=1
+    fi
+  fi
 
   local first_run=0
   { [ -f "$STATE_FILE" ] && [ "$RECONFIGURE" != 1 ]; } || first_run=1
@@ -275,6 +318,12 @@ resolve_config() {
       valid_domain "$DOMAIN" || die "Похоже, это не домен: $DOMAIN"
     fi
 
+    if [ -n "$DOMAIN" ] && ! is_ip "$DOMAIN"; then
+      ask WEB_SERVER "Веб-сервер: nginx (Let's Encrypt), caddy (авто-HTTPS) или none" "${WEB_SERVER:-nginx}"
+      WEB_SERVER="$(normalize_webserver "$WEB_SERVER")" \
+        || die "Неизвестный веб-сервер: $WEB_SERVER (доступны nginx, caddy, none)"
+    fi
+
     ask HOST_PORT "Порт на хосте" "${HOST_PORT:-3000}"
     ask ADMIN_LOGIN "Логин администратора" "${ADMIN_LOGIN:-admin}"
 
@@ -286,7 +335,7 @@ resolve_config() {
       fi
     fi
 
-    if [ "$WANT_NGINX" = 1 ] && [ "$WANT_TLS" = 1 ] && [ -n "$DOMAIN" ] && ! is_ip "$DOMAIN"; then
+    if [ "$WEB_SERVER" = nginx ] && [ "$WANT_TLS" = 1 ]; then
       ask EMAIL "E-mail для Let's Encrypt (Enter — без HTTPS)" "${EMAIL:-}"
     fi
   fi
@@ -294,27 +343,47 @@ resolve_config() {
   HOST_PORT="${HOST_PORT:-3000}"
   ADMIN_LOGIN="${ADMIN_LOGIN:-admin}"
   ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(gen_password)}"
-  [ -n "$DOMAIN" ] || WANT_NGINX=0
-  if is_ip "$DOMAIN"; then WANT_NGINX=0; fi
+
+  # без домена прокси не нужен: публикуем порт напрямую
+  if [ -z "$DOMAIN" ] || is_ip "$DOMAIN"; then
+    if [ "$WEB_SERVER" != none ]; then
+      info "Домен не указан — веб-сервер не настраиваю, сайт будет доступен по IP:порт"
+    fi
+    WEB_SERVER=none
+  fi
+  if [ "$WEB_SERVER" = none ]; then WANT_TLS=0; fi
 
   [[ "$HOST_PORT" =~ ^[0-9]+$ ]] && [ "$HOST_PORT" -ge 1 ] && [ "$HOST_PORT" -le 65535 ] \
     || die "Некорректный порт: $HOST_PORT"
 
-  if [ "$WANT_NGINX" = 0 ]; then WANT_TLS=0; fi
   if [ "$WANT_TLS" = 1 ] && [ -z "$DOMAIN" ]; then WANT_TLS=0; fi
-  if [ "$WANT_TLS" = 1 ] && [ -z "$EMAIL" ]; then
+  if [ "$WEB_SERVER" = nginx ] && [ "$WANT_TLS" = 1 ] && [ -z "$EMAIL" ]; then
     warn "Не указан e-mail — HTTPS настраивать не буду, сайт будет по HTTP."
     WANT_TLS=0
   fi
 
-  local tls_text="нет"
-  if [ "$WANT_TLS" = 1 ]; then tls_text="да (Let's Encrypt)"; fi
-  info "Каталог:   $INSTALL_DIR"
-  info "Домен:     ${DOMAIN:-<нет, доступ по IP:порт>}"
-  info "Порт:      $HOST_PORT"
-  info "Nginx:     $([ "$WANT_NGINX" = 1 ] && echo да || echo нет)"
-  info "HTTPS:     $tls_text"
-  info "Админ:     $ADMIN_LOGIN"
+  WANT_NGINX=0
+  if [ "$WEB_SERVER" = nginx ]; then WANT_NGINX=1; fi
+
+  local tls_text="нет" web_text
+  if [ "$WANT_TLS" = 1 ]; then
+    if [ "$WEB_SERVER" = caddy ]; then
+      tls_text="да (Caddy, автоматически)"
+    else
+      tls_text="да (Let's Encrypt)"
+    fi
+  fi
+  case "$WEB_SERVER" in
+    nginx) web_text="nginx" ;;
+    caddy) web_text="Caddy" ;;
+    *)     web_text="нет (порт $HOST_PORT)" ;;
+  esac
+  info "Каталог:    $INSTALL_DIR"
+  info "Домен:      ${DOMAIN:-<нет, доступ по IP:порт>}"
+  info "Веб-сервер: $web_text"
+  info "HTTPS:      $tls_text"
+  info "Порт:       $HOST_PORT"
+  info "Админ:      $ADMIN_LOGIN"
 
   confirm "Продолжить установку?" || die "Отменено пользователем."
 }
@@ -355,9 +424,9 @@ fetch_source() {
 
 write_config() {
   local bind="127.0.0.1" secure=0 trust=0
-  if [ "$WANT_NGINX" = 0 ]; then bind="0.0.0.0"; fi
+  if [ "$WEB_SERVER" = none ]; then bind="0.0.0.0"; fi
   if [ "$WANT_TLS" = 1 ]; then secure=1; fi
-  if [ "$WANT_NGINX" = 1 ]; then trust=1; fi
+  if [ "$WEB_SERVER" != none ]; then trust=1; fi
 
   info "Записываю настройки"
   if [ "$DRY_RUN" = 1 ]; then
@@ -386,6 +455,7 @@ write_config() {
     printf 'DOMAIN=%s\n' "$DOMAIN"
     printf 'PORT=%s\n' "$HOST_PORT"
     printf 'EMAIL=%s\n' "$EMAIL"
+    printf 'PROXY=%s\n' "$WEB_SERVER"
     printf 'NGINX=%s\n' "$WANT_NGINX"
     printf 'TLS=%s\n' "$WANT_TLS"
   } | $SUDO tee "$STATE_FILE" >/dev/null
@@ -502,11 +572,7 @@ server {
 EOF
 }
 
-setup_reverse_proxy() {
-  if [ "$WANT_NGINX" = 0 ]; then
-    info "Nginx не настраиваю: сайт будет доступен на порту $HOST_PORT"
-    return 0
-  fi
+setup_nginx() {
   [ -n "$DOMAIN" ] || return 0
 
   info "Настраиваю nginx для $DOMAIN"
@@ -561,10 +627,183 @@ setup_reverse_proxy() {
   fi
 }
 
+install_caddy() {
+  if command -v caddy >/dev/null 2>&1; then return 0; fi
+  if [ -n "$PM" ]; then
+    if pkg_install caddy; then return 0; fi
+  fi
+
+  warn "Пакет caddy недоступен — ставлю официальный бинарник"
+  local arch tmp
+  case "$(uname -m)" in
+    x86_64|amd64)  arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    armv7l|armv7)  arch=armv7 ;;
+    *)             die "Неизвестная архитектура для Caddy: $(uname -m)" ;;
+  esac
+
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=${arch}" -o "$tmp/caddy"; then
+    rm -rf "$tmp"
+    die "Не удалось скачать Caddy"
+  fi
+  run_sudo install -m 755 "$tmp/caddy" /usr/local/bin/caddy
+  rm -rf "$tmp"
+  run_sudo mkdir -p /etc/caddy
+
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit; unit="$(mktemp)"
+    cat > "$unit" <<'EOF'
+[Unit]
+Description=Caddy web server
+Documentation=https://caddyserver.com/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile
+Restart=on-failure
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    run_sudo install -m 644 "$unit" /etc/systemd/system/caddy.service
+    rm -f "$unit"
+    run_sudo systemctl daemon-reload
+  fi
+  ok "Caddy установлен"
+}
+
+reload_caddy() {
+  if command -v systemctl >/dev/null 2>&1; then
+    $SUDO systemctl enable caddy >/dev/null 2>&1 || true
+    if ! $SUDO systemctl restart caddy; then
+      die "Caddy не запустился. Проверьте логи: journalctl -u caddy"
+    fi
+  else
+    if ! $SUDO service caddy restart; then
+      die "Caddy не запустился. Проверьте системный журнал."
+    fi
+  fi
+}
+
+caddy_config() {
+  # Необязательный e-mail для ACME (если задан через --email).
+  if [ -n "$EMAIL" ]; then
+    printf '{\n\temail %s\n}\n\n' "$EMAIL"
+  fi
+  # С доменом Caddy сам получает сертификат; без TLS слушаем только :80.
+  if [ "$WANT_TLS" = 1 ]; then
+    printf '%s {\n' "$DOMAIN"
+  else
+    printf ':80 {\n'
+  fi
+  printf '\tencode gzip\n'
+  printf '\treverse_proxy 127.0.0.1:%s\n' "$HOST_PORT"
+  printf '}\n'
+}
+
+setup_caddy() {
+  if [ -z "$DOMAIN" ]; then
+    warn "Caddy выбран, но домен не указан — пропускаю настройку"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '[dry] установить Caddy (если нужно) и настроить /etc/caddy/Caddyfile для %s\n' "$DOMAIN"
+    return 0
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx 2>/dev/null; then
+    die "Порты 80/443 заняты nginx. Выберите --webserver nginx или остановите nginx (systemctl stop nginx)."
+  fi
+
+  info "Настраиваю Caddy для $DOMAIN"
+  install_caddy
+
+  local main=/etc/caddy/Caddyfile snippet=/etc/caddy/santa.caddy
+  local marker='# Managed by santa-install'
+  local tmpf; tmpf="$(mktemp)"
+  { printf '%s\n' "$marker"; caddy_config; } > "$tmpf"
+
+  if ! $SUDO caddy validate --config "$tmpf" --adapter caddyfile >/dev/null 2>&1; then
+    rm -f "$tmpf"
+    die "Конфиг Caddy не прошёл проверку"
+  fi
+
+  run_sudo mkdir -p /etc/caddy
+
+  local action backup=""
+  if [ ! -f "$main" ]; then
+    action=create
+  elif [ "$(head -n 1 "$main")" = "$marker" ]; then
+    # файл полностью наш — можно перезаписать
+    action=update
+    backup="${main}.bak.$(date +%Y%m%d%H%M%S).$$"
+    run_sudo cp -a "$main" "$backup"
+  elif grep -q 'root \* /usr/share/caddy' "$main"; then
+    # стандартная заглушка Debian — заменяем своим конфигом
+    action=replace
+    backup="${main}.bak.$(date +%Y%m%d%H%M%S).$$"
+    run_sudo cp -a "$main" "$backup"
+  elif grep -qF "$marker" "$main"; then
+    # чужой конфиг уже дополнен нашим import — не трогаем его
+    action=already
+  else
+    # чужой конфиг: сохраняем и добавляем только import своего файла
+    action=append
+    backup="${main}.bak.$(date +%Y%m%d%H%M%S).$$"
+    run_sudo cp -a "$main" "$backup"
+  fi
+
+  $SUDO install -m 644 "$tmpf" "$snippet"
+  rm -f "$tmpf"
+
+  case "$action" in
+    append)
+      { printf '\n%s\n' "$marker"; printf 'import %s\n' "$snippet"; } \
+        | $SUDO tee -a "$main" >/dev/null
+      ;;
+    create|replace|update)
+      { printf '%s\n' "$marker"; printf 'import %s\n' "$snippet"; } \
+        | $SUDO tee "$main" >/dev/null
+      ;;
+    already)
+      : ;;
+  esac
+
+  if ! $SUDO caddy validate --config "$main" --adapter caddyfile >/dev/null 2>&1; then
+    if [ "$action" = create ]; then
+      run_sudo rm -f "$main" "$snippet"
+    else
+      run_sudo cp -a "$backup" "$main"
+    fi
+    die "Не удалось применить конфиг Caddy (конфликт с существующим Caddyfile). Старый конфиг восстановлен."
+  fi
+  if [ -n "$backup" ]; then info "Резервная копия Caddyfile: $backup"; fi
+
+  reload_caddy
+  ok "Caddy настроен"
+}
+
+setup_reverse_proxy() {
+  case "$WEB_SERVER" in
+    caddy) setup_caddy ;;
+    nginx) setup_nginx ;;
+    *)
+      info "Веб-сервер не настраиваю: сайт будет доступен на порту $HOST_PORT"
+      ;;
+  esac
+}
+
 # ---------- итог ----------
 print_summary() {
   local url ip
-  if [ "$WANT_NGINX" = 1 ] && [ -n "$DOMAIN" ]; then
+  if [ "$WEB_SERVER" != none ] && [ -n "$DOMAIN" ]; then
     if [ "$WANT_TLS" = 1 ]; then url="https://$DOMAIN"; else url="http://$DOMAIN"; fi
   else
     ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -585,7 +824,7 @@ print_summary() {
   printf '    docker compose --project-directory %s exec santa cat /data/admin-credentials.txt\n' "$INSTALL_DIR"
   printf '\n  Логи:\n'
   printf '    docker compose --project-directory %s logs -f\n' "$INSTALL_DIR"
-  if [ "$WANT_NGINX" = 1 ]; then
+  if [ "$WEB_SERVER" != none ]; then
     printf '\n  Откройте в фаерволе порты 80 и 443.\n\n'
   else
     printf '\n  Откройте в фаерволе порт %s.\n\n' "$HOST_PORT"

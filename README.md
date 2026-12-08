@@ -14,12 +14,36 @@ bash <(curl -Ls https://raw.githubusercontent.com/leo0797/secret-santa/master/in
 Скрипт:
 
 - установит Docker Engine и compose, если их ещё нет;
-- спросит домен, порт и данные администратора;
+- спросит домен, веб-сервер, порт и данные администратора;
 - скачает исходники и соберёт контейнер;
-- при указанном домене настроит nginx и HTTPS (Let's Encrypt);
+- настроит выбранный веб-сервер и HTTPS;
 - запустит сайт и напечатает адрес.
 
+Веб-сервер выбирается при запуске:
+
+- **nginx** (по умолчанию) — HTTPS через Let's Encrypt, нужен e-mail;
+- **Caddy** — сам получает и продлевает сертификат, e-mail не нужен;
+- **none** — без прокси, сайт открывается напрямую по `http://IP:порт`.
+
 Если домен не указывать, сайт поднимется напрямую по `http://IP:порт`.
+
+Выбор можно задать флагами, без вопросов:
+
+```bash
+# nginx + Let's Encrypt
+bash <(curl -Ls https://raw.githubusercontent.com/leo0797/secret-santa/master/install.sh) \
+  --domain santa.example.com --email me@example.com --nginx
+
+# Caddy с автоматическим HTTPS
+bash <(curl -Ls https://raw.githubusercontent.com/leo0797/secret-santa/master/install.sh) \
+  --domain santa.example.com --caddy
+
+# без прокси, по IP:порт
+bash <(curl -Ls https://raw.githubusercontent.com/leo0797/secret-santa/master/install.sh) --no-nginx
+```
+
+Caddy занимает порты 80/443 сам, поэтому не ставится рядом с уже работающим
+nginx на тех же портах — в этом случае установщик попросит выбрать nginx.
 
 Требования: Linux с правами root/sudo и доступом в интернет; открытый порт
 (80/443 — для домена, либо выбранный порт — для доступа по IP).
@@ -74,7 +98,8 @@ docker compose up -d --build
 ```
 
 - `SANTA_BIND=127.0.0.1` по умолчанию: порт доступен только локально, наружу его
-  отдаёт nginx. Для прямого доступа поставьте `SANTA_BIND=0.0.0.0`.
+  отдаёт обратный прокси (nginx или Caddy). Для прямого доступа поставьте
+  `SANTA_BIND=0.0.0.0`.
 - Данные (SQLite и `admin-credentials.txt`) лежат в томе `santa-data`; пересоздание
   контейнера их не удаляет.
 - Пароль администратора: `docker compose exec santa cat /data/admin-credentials.txt`.

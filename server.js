@@ -864,7 +864,7 @@ function lanAddresses() {
 
 server.on('error', (error) => {
   if (error.code === 'EADDRINUSE') {
-    console.error(`Порт ${PORT} уже занят. Задайте другой: set PORT=3001 && start.cmd`);
+    console.error(`Порт ${PORT} уже занят. Задайте другой порт в переменной PORT.`);
   } else {
     console.error(error);
   }

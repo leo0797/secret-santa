@@ -543,6 +543,7 @@ install_certbot() {
 
 reload_nginx() {
   if command -v systemctl >/dev/null 2>&1; then
+    $SUDO systemctl enable nginx >/dev/null 2>&1 || true
     $SUDO systemctl reload nginx 2>/dev/null || $SUDO systemctl restart nginx
   else
     $SUDO service nginx reload 2>/dev/null || $SUDO service nginx restart
@@ -605,9 +606,10 @@ setup_nginx() {
       | $SUDO tee "$target" >/dev/null
     if [ -n "$link" ]; then run_sudo ln -sfn "$target" "$link"; fi
     run_sudo nginx -t
-    reload_nginx
     ok "nginx настроен"
   fi
+
+  reload_nginx
 
   if [ "$WANT_TLS" = 1 ]; then
     command -v certbot >/dev/null 2>&1 || install_certbot

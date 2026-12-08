@@ -145,6 +145,64 @@ data/                база и файл с данными админа (соз
 CSRF, обход каталога, подделку и просрочку сессий, утечку паролей и личных данных,
 лимиты перебора и заголовки безопасности.
 
+## Docker
+
+Собрать и запустить контейнер одной командой из корня репозитория:
+
+```bash
+cp .env.example .env          # один раз: указать домен и включить HTTPS-cookie
+docker compose up -d --build
+```
+
+- Сайт слушает `127.0.0.1:3000` на хосте — наружу его отдаёт nginx (см. раздел ниже).
+  Нужен прямой доступ без прокси — замените в `docker-compose.yml` порт на `"3000:3000"`.
+- Данные (SQLite и `admin-credentials.txt`) лежат в томе `santa-data`, поэтому
+  пересоздание контейнера их не удаляет.
+- Пароль администратора при **первом** запуске печатается в логах:
+
+```bash
+docker compose logs santa
+# или
+docker compose exec santa cat /data/admin-credentials.txt
+```
+
+- Обновление после `git pull` — той же командой: `docker compose up -d --build`.
+- Остановить: `docker compose down` (том с данными сохраняется).
+
+### Переход с установки через systemd
+
+Если приложение уже запущено как служба `santa` (порт 3000 занят), сначала остановите
+её и перенесите существующую базу в том:
+
+```bash
+sudo systemctl stop santa
+sudo systemctl disable santa          # чтобы не поднялась после перезагрузки
+docker volume create santa-data
+docker run --rm -v santa-data:/data -v /opt/santa/data:/old:ro alpine \
+  sh -c 'cp -a /old/. /data/ && chown -R 1000:1000 /data'
+docker compose up -d --build
+```
+
+nginx менять не нужно — он по-прежнему проксирует `127.0.0.1:3000`.
+
+Без compose:
+
+```bash
+docker build -t santa .
+docker run -d --name santa --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 -v santa-data:/data santa
+```
+
+Резервная копия тома:
+
+```bash
+docker run --rm -v santa-data:/data -v "$PWD":/backup alpine \
+  tar czf /backup/santa-data-$(date +%F).tar.gz -C /data .
+```
+
+Образ собирается из этих же исходников, внешних зависимостей нет; базовый образ —
+`node:24-slim` (нужен Node.js 24 из-за встроенного `node:sqlite`).
+
 ## Развёртывание на Debian
 
 Приложение переносится почти без изменений: внешних зависимостей нет, а от Windows

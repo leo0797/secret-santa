@@ -1,0 +1,12 @@
+.git
+.gitignore
+.github
+data
+node_modules
+.runtime
+*.log
+.env
+*.db
+*.db-shm
+*.db-wal
+admin-credentials.txt

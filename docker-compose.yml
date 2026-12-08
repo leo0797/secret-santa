@@ -1,0 +1,42 @@
+name: santa
+
+services:
+  santa:
+    image: santa:latest
+    build:
+      context: .
+    container_name: santa
+    restart: unless-stopped
+
+    # По умолчанию порт доступен только на localhost — наружу отдаёт nginx хоста.
+    # Чтобы открыть напрямую, замените на "3000:3000".
+    ports:
+      - "127.0.0.1:${SANTA_PORT:-3000}:3000"
+
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      SANTA_DATA_DIR: /data
+      SANTA_ALLOWED_HOSTS: ${SANTA_ALLOWED_HOSTS:-}
+      SANTA_SECURE_COOKIES: ${SANTA_SECURE_COOKIES:-0}
+      SANTA_TRUST_PROXY: ${SANTA_TRUST_PROXY:-0}
+      SANTA_ADMIN_LOGIN: ${SANTA_ADMIN_LOGIN:-admin}
+      SANTA_ADMIN_PASSWORD: ${SANTA_ADMIN_PASSWORD:-}
+
+    volumes:
+      - santa-data:/data
+
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const s=require('net').connect(Number(process.env.PORT)||3000,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  santa-data:
+    name: santa-data

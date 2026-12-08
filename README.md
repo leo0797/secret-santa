@@ -3,6 +3,38 @@
 Веб-приложение для новогоднего обмена подарками: несколько изолированных «коробок»
 (например, по одной на каждую компанию), регистрация участников, желания и жеребьёвка.
 
+## Быстрый старт
+
+Одна команда на чистом Linux-сервере (Debian/Ubuntu, RHEL, Alpine):
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/leo0797/secret-santa/master/install.sh)
+```
+
+Скрипт:
+
+- установит Docker Engine и compose, если их ещё нет;
+- спросит домен, порт и данные администратора;
+- скачает исходники и соберёт контейнер;
+- при указанном домене настроит nginx и HTTPS (Let's Encrypt);
+- запустит сайт и напечатает адрес.
+
+Если домен не указывать, сайт поднимется напрямую по `http://IP:порт`.
+
+Требования: Linux с правами root/sudo и доступом в интернет; открытый порт
+(80/443 — для домена, либо выбранный порт — для доступа по IP).
+
+Пароль администратора при первом запуске создаётся автоматически:
+
+```bash
+docker compose --project-directory /opt/santa exec santa cat /data/admin-credentials.txt
+```
+
+Повторный запуск той же команды обновляет установку; данные в томе `santa-data`
+сохраняются. Перед запуском скрипт можно прочитать:
+[`install.sh`](https://github.com/leo0797/secret-santa/blob/master/install.sh).
+Все флаги и переменные — `--help`.
+
 ## Возможности
 
 - **Регистрация и вход** — логин, пароль и имя. Сессии на 30 дней, пароли хранятся как scrypt-хеши.
@@ -17,47 +49,6 @@
 - **Новогодний интерфейс** — гирлянда, падающий снег, мерцающие звёзды, «распаковка» подарка и конфетти.
 - **Работает по сети** — коллеги подключаются с других устройств по локальному адресу.
 
-## Быстрый старт
-
-```bat
-start.cmd
-```
-
-Откроется сервер и напечатает адреса:
-
-```
-Локально:  http://localhost:3000
-В сети:    http://192.168.x.x:3000
-```
-
-Откройте адрес в браузере. Готово.
-
-Если Node.js уже установлен в системе, можно запустить напрямую:
-
-```bat
-node server.js
-```
-
-Другой порт:
-
-```bat
-set PORT=3001 && start.cmd
-```
-
-### Админская учётка
-
-При **первом** запуске создаётся администратор, а его логин и пароль сохраняются в
-`data/admin-credentials.txt` (и печатаются в консоль). Логин по умолчанию — `admin`,
-пароль генерируется случайно.
-
-Можно задать свои данные через переменные окружения до первого запуска:
-
-```bat
-set SANTA_ADMIN_LOGIN=ded
-set SANTA_ADMIN_PASSWORD=очень-секретный-пароль
-start.cmd
-```
-
 ## Как играть
 
 1. Организатор регистрируется и нажимает **«＋ Создать коробку»** — получает код приглашения.
@@ -71,28 +62,38 @@ start.cmd
 Организатор может выключить автожеребьёвку и провести её вручную. Администратор может
 сделать это в любой коробке со страницы **«Админ-панель»**.
 
-## Технологии
+## Ручная установка через Docker
 
-Без внешних зависимостей — только Node.js (версия 24+) и встроенный SQLite (`node:sqlite`).
+Если не хочется запускать установщик:
 
-```
-server.js            HTTP-сервер, маршруты API, статика
-lib/db.js            база данных, схема, создание админа
-lib/auth.js          пароли, сессии, коды приглашений
-lib/game.js          алгоритм жеребьёвки (случайный цикл без самоподарков)
-lib/chat.js          анонимный чат Санты и подопечного
-lib/http.js          вспомогательные функции HTTP
-public/index.html    разметка страницы
-public/styles.css    новогодние стили
-public/app.js        вся клиентская логика (SPA)
-scripts/smoke-test.js    сквозной тест API
-scripts/security-test.js тесты безопасности (инъекции, доступ, лимиты)
-start.cmd            запуск на Windows
-data/                база и файл с данными админа (создаётся при первом запуске)
-.runtime/            встроенный Node.js (можно удалить, если Node установлен в системе)
+```bash
+git clone https://github.com/leo0797/secret-santa.git
+cd secret-santa
+cp .env.example .env          # домен, порт и режим HTTPS
+docker compose up -d --build
 ```
 
-База данных — `data/santa.db`. Чтобы начать заново, остановите сервер и удалите папку `data`.
+- `SANTA_BIND=127.0.0.1` по умолчанию: порт доступен только локально, наружу его
+  отдаёт nginx. Для прямого доступа поставьте `SANTA_BIND=0.0.0.0`.
+- Данные (SQLite и `admin-credentials.txt`) лежат в томе `santa-data`; пересоздание
+  контейнера их не удаляет.
+- Пароль администратора: `docker compose exec santa cat /data/admin-credentials.txt`.
+- Обновление: `docker compose up -d --build`. Остановка: `docker compose down`.
+
+Без compose:
+
+```bash
+docker build -t santa .
+docker run -d --name santa --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 -v santa-data:/data santa
+```
+
+Резервная копия тома:
+
+```bash
+docker run --rm -v santa-data:/data -v "$PWD":/backup alpine \
+  tar czf /backup/santa-data-$(date +%F).tar.gz -C /data .
+```
 
 ## Переменные окружения
 
@@ -106,6 +107,8 @@ data/                база и файл с данными админа (соз
 | `SANTA_SECURE_COOKIES`| `0`          | `1` — добавить флаг `Secure` к cookie сессии (когда сайт открыт по HTTPS) |
 | `SANTA_ALLOWED_HOSTS` | пусто        | Список разрешённых хостов через запятую, например `localhost,192.168.1.5` — защита от DNS-rebinding при работе по сети |
 | `SANTA_TRUST_PROXY`   | `0`          | `1` — доверять заголовку `X-Forwarded-For` от обратного прокси (реальный IP клиента для лимитов). Включайте только за своим прокси |
+
+В Docker-установке эти значения задаются в файле `.env` рядом с `docker-compose.yml`.
 
 ## Безопасность
 
@@ -129,201 +132,6 @@ data/                база и файл с данными админа (соз
 - не публикуйте порт в интернет без HTTPS-прокси (nginx/Caddy);
 - при работе через HTTPS запускайте с `SANTA_SECURE_COOKIES=1`;
 - задайте `SANTA_ALLOWED_HOSTS=localhost,<ваш-IP>`, чтобы отсечь обращения по чужим доменным именам.
-
-## Тесты
-
-```bat
-.runtime\node-v26.13.1-win-x64\node.exe scripts\smoke-test.js
-.runtime\node-v26.13.1-win-x64\node.exe scripts\security-test.js
-```
-
-`smoke-test.js` поднимает отдельный сервер и отдельную базу и прогоняет регистрацию, приглашения,
-желания, автожеребьёвку, проверку приватности желаний, ручную жеребьёвку администратором,
-исключение участников, блокировки после жеребьёвки и удаление коробок.
-
-`security-test.js` проверяет стойкость к SQL-инъекциям, доступ к чужим коробкам и чату (IDOR),
-CSRF, обход каталога, подделку и просрочку сессий, утечку паролей и личных данных,
-лимиты перебора и заголовки безопасности.
-
-## Docker
-
-Собрать и запустить контейнер одной командой из корня репозитория:
-
-```bash
-cp .env.example .env          # один раз: указать домен и включить HTTPS-cookie
-docker compose up -d --build
-```
-
-- Сайт слушает `127.0.0.1:3000` на хосте — наружу его отдаёт nginx (см. раздел ниже).
-  Нужен прямой доступ без прокси — замените в `docker-compose.yml` порт на `"3000:3000"`.
-- Данные (SQLite и `admin-credentials.txt`) лежат в томе `santa-data`, поэтому
-  пересоздание контейнера их не удаляет.
-- Пароль администратора при **первом** запуске печатается в логах:
-
-```bash
-docker compose logs santa
-# или
-docker compose exec santa cat /data/admin-credentials.txt
-```
-
-- Обновление после `git pull` — той же командой: `docker compose up -d --build`.
-- Остановить: `docker compose down` (том с данными сохраняется).
-
-### Переход с установки через systemd
-
-Если приложение уже запущено как служба `santa` (порт 3000 занят), сначала остановите
-её и перенесите существующую базу в том:
-
-```bash
-sudo systemctl stop santa
-sudo systemctl disable santa          # чтобы не поднялась после перезагрузки
-docker volume create santa-data
-docker run --rm -v santa-data:/data -v /opt/santa/data:/old:ro alpine \
-  sh -c 'cp -a /old/. /data/ && chown -R 1000:1000 /data'
-docker compose up -d --build
-```
-
-nginx менять не нужно — он по-прежнему проксирует `127.0.0.1:3000`.
-
-Без compose:
-
-```bash
-docker build -t santa .
-docker run -d --name santa --restart unless-stopped \
-  -p 127.0.0.1:3000:3000 -v santa-data:/data santa
-```
-
-Резервная копия тома:
-
-```bash
-docker run --rm -v santa-data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/santa-data-$(date +%F).tar.gz -C /data .
-```
-
-Образ собирается из этих же исходников, внешних зависимостей нет; базовый образ —
-`node:24-slim` (нужен Node.js 24 из-за встроенного `node:sqlite`).
-
-## Развёртывание на Debian
-
-Приложение переносится почти без изменений: внешних зависимостей нет, а от Windows
-зависят только папка `.runtime/` (встроенный Node) и `start.cmd`. На сервере они не нужны.
-
-### Что нужно
-
-- Debian 12/13 (или Ubuntu 22.04+).
-- **Node.js 24 LTS или новее** — ради встроенного `node:sqlite` (без флагов).
-- Пользователь без root-прав для приложения.
-- nginx + сертификат Let's Encrypt для HTTPS.
-
-### Порядок операций
-
-**1. Скопировать проект на сервер** (без `.runtime` и `.cmd`):
-
-```bash
-# с локальной машины
-rsync -av --exclude '.runtime' --exclude 'data' \
-  "./" user@server:/opt/santa/
-```
-
-**2. Установить Node.js 24 LTS:**
-
-```bash
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo bash -
-sudo apt-get install -y nodejs
-node -v                       # v24.x
-node -e "require('node:sqlite')"   # не должно быть ошибок
-```
-
-**3. Создать пользователя и подготовить папки:**
-
-```bash
-sudo useradd --system --home-dir /opt/santa --shell /usr/sbin/nologin santa
-sudo mkdir -p /opt/santa/data
-sudo chown -R santa:santa /opt/santa
-sudo chmod 700 /opt/santa/data
-```
-
-**4. Настроить окружение** — скопировать `deploy/santa.env.example` в `/etc/santa.env`
-и указать домен:
-
-```bash
-sudo install -m 600 -o root -g santa deploy/santa.env.example /etc/santa.env
-sudo nano /etc/santa.env      # SANTA_ALLOWED_HOSTS=santa.example.com
-```
-
-Ключевые переменные для сервера: `HOST=127.0.0.1`, `SANTA_SECURE_COOKIES=1`,
-`SANTA_ALLOWED_HOSTS=<домен>`, `SANTA_TRUST_PROXY=1`.
-
-**5. Установить systemd-сервис** (файл `deploy/santa.service`):
-
-```bash
-sudo install -m 644 deploy/santa.service /etc/systemd/system/santa.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now santa
-sudo systemctl status santa
-curl -s http://127.0.0.1:3000/api/me    # {"user":null} — сервер жив
-```
-
-Логин/пароль администратора печатаются при первом запуске и лежат в
-`/opt/santa/data/admin-credentials.txt`.
-
-**6. Настроить nginx и HTTPS** (файл `deploy/nginx-santa.conf`):
-
-```bash
-sudo apt-get install -y nginx certbot python3-certbot-nginx
-sudo cp deploy/nginx-santa.conf /etc/nginx/sites-available/santa
-sudo sed -i 's/santa.example.com/ваш.домен/' /etc/nginx/sites-available/santa
-sudo ln -s /etc/nginx/sites-available/santa /etc/nginx/sites-enabled/santa
-sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d ваш.домен        # получит сертификат и включит HTTPS
-```
-
-**7. Фаервол** — открыть только SSH/HTTP/HTTPS, порт 3000 наружу не выпускать:
-
-```bash
-sudo apt-get install -y ufw
-sudo ufw allow OpenSSH
-sudo ufw allow 'Nginx Full'
-sudo ufw enable
-```
-
-**8. Резервные копии** — база работает в режиме WAL, поэтому копировать её «на живую»
-нельзя. Используйте `deploy/backup.sh` (онлайн-бэкап через `sqlite3 .backup`):
-
-```bash
-sudo apt-get install -y sqlite3
-sudo install -m 755 deploy/backup.sh /opt/santa/deploy/backup.sh
-echo '30 3 * * * /opt/santa/deploy/backup.sh >> /var/log/santa-backup.log 2>&1' | sudo crontab -
-```
-
-**9. Обновление версии** — заменить файлы кода и перезапустить; схема БД мигрирует сама
-при старте (`CREATE TABLE IF NOT EXISTS`):
-
-```bash
-sudo systemctl stop santa
-# залить новую версию в /opt/santa (кроме data/)
-sudo chown -R santa:santa /opt/santa
-sudo systemctl start santa
-```
-
-### Быстрый путь
-
-Есть скрипт, который делает шаги 1–5 автоматически (Node, пользователь, права, systemd):
-
-```bash
-cd /opt/santa
-sudo bash deploy/install.sh
-```
-
-Готовые файлы лежат в папке `deploy/`:
-
-```
-deploy/install.sh          установка Node, пользователя и сервиса
-deploy/santa.service       systemd-юнит с базовым ужесточением
-deploy/santa.env.example   шаблон /etc/santa.env
-deploy/nginx-santa.conf    reverse proxy + HTTPS
-deploy/backup.sh           резервные копии базы и данных админа
-```
 
 ## Идеи для развития
 

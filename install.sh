@@ -718,8 +718,18 @@ setup_caddy() {
     return 0
   fi
 
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx 2>/dev/null; then
-    die "Порты 80/443 заняты nginx. Выберите --webserver nginx или остановите nginx (systemctl stop nginx)."
+  # Смотрим, кто реально занимает 80/443. Запущенный, но пустой nginx не мешает.
+  local busy=""
+  if command -v ss >/dev/null 2>&1; then
+    busy="$(ss -ltnpH 2>/dev/null | awk '$4 ~ /:(80|443)$/ {print}')"
+  elif command -v netstat >/dev/null 2>&1; then
+    busy="$(netstat -ltnp 2>/dev/null | awk '$4 ~ /:(80|443)$/ {print}')"
+  fi
+  if [ -n "$busy" ] && ! printf '%s\n' "$busy" | grep -qi 'caddy'; then
+    if printf '%s\n' "$busy" | grep -qi 'nginx'; then
+      die "Порты 80/443 заняты nginx. Выберите --webserver nginx или остановите nginx (systemctl stop nginx)."
+    fi
+    die "Порты 80/443 заняты другим процессом. Освободите их или выберите --webserver nginx."
   fi
 
   info "Настраиваю Caddy для $DOMAIN"

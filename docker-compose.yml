@@ -57,6 +57,10 @@ services:
       SANTA_BACKUP_KEEP: ${SANTA_BACKUP_KEEP:-14}
       SANTA_BACKUP_INTERVAL_HOURS: ${SANTA_BACKUP_INTERVAL_HOURS:-24}
 
+    # У образа есть healthcheck для веб-порта — резервному процессу он не подходит.
+    healthcheck:
+      disable: true
+
     volumes:
       - santa-data:/data
 

@@ -52,6 +52,8 @@ ARG_NO_NGINX=0; ARG_NO_TLS=0
 ASSUME_YES="${SANTA_YES:-0}"
 DRY_RUN=0
 RECONFIGURE=0
+BACKUP_KEEP=""
+BACKUP_INTERVAL_HOURS=""
 
 usage() {
   cat <<'EOF'
@@ -274,6 +276,8 @@ resolve_config() {
     : "${WANT_TLS:=1}"
     if [ -f "$INSTALL_DIR/.env" ]; then
       ADMIN_PASSWORD="$(sed -n 's/^SANTA_ADMIN_PASSWORD="\(.*\)"$/\1/p' "$INSTALL_DIR/.env" | tail -n 1)"
+      BACKUP_KEEP="$(sed -n 's/^SANTA_BACKUP_KEEP=//p' "$INSTALL_DIR/.env" | tail -n 1 | tr -d '"')"
+      BACKUP_INTERVAL_HOURS="$(sed -n 's/^SANTA_BACKUP_INTERVAL_HOURS=//p' "$INSTALL_DIR/.env" | tail -n 1 | tr -d '"')"
     fi
     if [ "$RECONFIGURE" != 1 ]; then
       info "Найден существующий конфиг — обновляю установку (--reconfigure чтобы изменить настройки)"
@@ -424,9 +428,12 @@ fetch_source() {
 
 write_config() {
   local bind="127.0.0.1" secure=0 trust=0
+  local backup_keep="${BACKUP_KEEP:-14}" backup_interval="${BACKUP_INTERVAL_HOURS:-24}"
   if [ "$WEB_SERVER" = none ]; then bind="0.0.0.0"; fi
   if [ "$WANT_TLS" = 1 ]; then secure=1; fi
   if [ "$WEB_SERVER" != none ]; then trust=1; fi
+  [[ "$backup_keep" =~ ^[0-9]+$ ]] || backup_keep=14
+  [[ "$backup_interval" =~ ^[0-9]+$ ]] || backup_interval=24
 
   info "Записываю настройки"
   if [ "$DRY_RUN" = 1 ]; then
@@ -446,6 +453,8 @@ write_config() {
       printf 'SANTA_TRUST_PROXY=%s\n' "$trust"
       printf 'SANTA_ADMIN_LOGIN="%s"\n' "$(dotenv_escape "$ADMIN_LOGIN")"
       printf 'SANTA_ADMIN_PASSWORD="%s"\n' "$(dotenv_escape "$ADMIN_PASSWORD")"
+      printf 'SANTA_BACKUP_KEEP=%s\n' "$backup_keep"
+      printf 'SANTA_BACKUP_INTERVAL_HOURS=%s\n' "$backup_interval"
     } > "$tmpf"
   )
   $SUDO install -m 600 "$tmpf" "$INSTALL_DIR/.env"

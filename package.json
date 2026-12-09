@@ -1,0 +1,17 @@
+{
+  "name": "secret-santa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Тайный Санта — семейный и офисный обмен подарками",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node scripts/smoke-test.js && node scripts/security-test.js",
+    "test:smoke": "node scripts/smoke-test.js",
+    "test:security": "node scripts/security-test.js",
+    "backup": "node scripts/backup.js"
+  }
+}

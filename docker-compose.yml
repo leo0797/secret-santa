@@ -37,6 +37,29 @@ services:
       retries: 3
       start_period: 5s
 
+  # Автоматические резервные копии базы. Отдельный процесс в том же образе:
+  # SQLite-снимок через VACUUM INTO, проверка целостности и ротация старых копий.
+  backup:
+    image: santa:latest
+    build:
+      context: .
+    container_name: santa-backup
+    restart: unless-stopped
+    depends_on:
+      santa:
+        condition: service_started
+
+    command: ["node", "scripts/backup.js", "--loop"]
+
+    environment:
+      SANTA_DATA_DIR: /data
+      SANTA_BACKUP_DIR: /data/backups
+      SANTA_BACKUP_KEEP: ${SANTA_BACKUP_KEEP:-14}
+      SANTA_BACKUP_INTERVAL_HOURS: ${SANTA_BACKUP_INTERVAL_HOURS:-24}
+
+    volumes:
+      - santa-data:/data
+
 volumes:
   santa-data:
     name: santa-data

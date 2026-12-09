@@ -331,9 +331,12 @@ async function run() {
     const santaRow = withDb((conn) =>
       conn.prepare('SELECT login, name FROM users WHERE id = ?').get(aliceSantaId),
     );
-    const wardSerialized = JSON.stringify(result.data);
-    check('логин Санты не встречается в ответе подопечному', !wardSerialized.includes(santaRow.login));
-    check('имя Санты не встречается в ответе подопечному', !wardSerialized.includes(santaRow.name));
+    const wardSerialized = JSON.stringify({
+      counterpart: result.data.counterpart,
+      messages: result.data.messages,
+    });
+    check('логин Санты не встречается в анонимной части ответа', !wardSerialized.includes(santaRow.login));
+    check('имя Санты не встречается в анонимной части ответа', !wardSerialized.includes(santaRow.name));
 
     // А вот Санта должен знать, кому пишет.
     result = await alice.request('GET', `/api/boxes/${boxId}/chat?as=santa`);

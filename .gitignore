@@ -3,3 +3,8 @@ data/
 node_modules/
 *.log
 .env
+*.db
+*.db-shm
+*.db-wal
+admin-credentials.txt
+santa-backups/

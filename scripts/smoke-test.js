@@ -177,7 +177,10 @@ async function run() {
     };
 
     await organizer.request('POST', `/api/boxes/${boxId}/wish`, { wish: wishes.organizer });
-    await alice.request('POST', `/api/boxes/${boxId}/wish`, { wish: wishes.alice });
+    await alice.request('POST', `/api/boxes/${boxId}/wish`, {
+      wish: wishes.alice,
+      wishlist: ['Книга про космос', 'https://example.com/space'],
+    });
     await bob.request('POST', `/api/boxes/${boxId}/wish`, { wish: wishes.bob });
 
     result = await bob.request('GET', `/api/boxes/${boxId}`);
@@ -212,6 +215,7 @@ async function run() {
     let allAssigned = true;
     let noSelf = true;
     let wishesMatch = true;
+    let wishlistMatch = true;
 
     for (const [key, client] of Object.entries(clients)) {
       const view = await client.request('GET', `/api/boxes/${boxId}`);
@@ -223,11 +227,18 @@ async function run() {
       assignments.set(logins[key], assigned.name);
       if (assigned.name === names[logins[key]]) noSelf = false;
       if (assigned.wish !== wishByName[assigned.name]) wishesMatch = false;
+      if (
+        assigned.name === 'Алиса' &&
+        (!Array.isArray(assigned.wishlist) || assigned.wishlist.length !== 2)
+      ) {
+        wishlistMatch = false;
+      }
     }
 
     check('подопечный назначен каждому', allAssigned);
     check('никто не дарит сам себе', noSelf);
     check('желание подопечного показывается верно', wishesMatch);
+    check('вишлист подопечного показывается Санте', wishlistMatch);
     check('все четыре участника назначены ровно один раз', new Set(assignments.values()).size === 4);
 
     result = await alice.request('GET', `/api/boxes/${boxId}`);
@@ -237,8 +248,30 @@ async function run() {
     check('организатор видит карту назначений', Array.isArray(result.data.assignments) && result.data.assignments.length === 4);
 
     console.log('\nБлокировки после жеребьёвки');
-    result = await alice.request('POST', `/api/boxes/${boxId}/wish`, { wish: 'Новое желание' });
-    check('желание после жеребьёвки изменить нельзя', result.status === 409);
+    result = await alice.request('POST', `/api/boxes/${boxId}/wish`, {
+      wish: 'Книга про космос и телескоп',
+      wishlist: ['Телескоп', 'https://example.com/telescope'],
+    });
+    check(
+      'желание можно дополнить после жеребьёвки',
+      result.status === 200 && result.data.me.wish.includes('телескоп'),
+    );
+
+    const aliceId = (await alice.request('GET', '/api/me')).data.user.id;
+    let santaView = null;
+    for (const client of Object.values(clients)) {
+      const view = await client.request('GET', `/api/boxes/${boxId}`);
+      if (view.data.me.assigned && view.data.me.assigned.id === aliceId) {
+        santaView = view.data;
+        break;
+      }
+    }
+    check(
+      'Санта видит обновлённое желание и вишлист',
+      Boolean(santaView) &&
+        santaView.me.assigned.wish.includes('телескоп') &&
+        santaView.me.assigned.wishlist.length === 2,
+    );
 
     result = await alice.request('POST', `/api/boxes/${boxId}/draw`, {});
     check('участник не может провести жеребьёвку', result.status === 403);
@@ -262,6 +295,41 @@ async function run() {
     await bob.request('POST', '/api/boxes/join', { code: code2 });
     await carol.request('POST', '/api/boxes/join', { code: code2 });
 
+    const organizerId = (await organizer.request('GET', '/api/me')).data.user.id;
+    const aliceId2 = (await alice.request('GET', '/api/me')).data.user.id;
+    const bobId2 = (await bob.request('GET', '/api/me')).data.user.id;
+
+    result = await organizer.request('POST', `/api/boxes/${box2}/organizers`, {
+      userId: aliceId2,
+    });
+    check(
+      'назначен соорганизатор',
+      result.status === 200 && result.data.box.organizers.length === 2,
+    );
+
+    result = await alice.request('GET', `/api/boxes/${box2}`);
+    check('соорганизатор видит управление коробкой', result.data.box.canManage === true);
+
+    result = await organizer.request('POST', `/api/boxes/${box2}/exclusions`, {
+      aId: organizerId,
+      bId: bobId2,
+    });
+    check(
+      'исключение в жеребьёвке добавлено',
+      result.status === 200 && result.data.exclusions.length === 1,
+    );
+
+    const lowPair = Math.min(organizerId, bobId2);
+    const highPair = Math.max(organizerId, bobId2);
+    result = await alice.request(
+      'DELETE',
+      `/api/boxes/${box2}/exclusions/${lowPair}/${highPair}`,
+    );
+    check(
+      'соорганизатор может убрать исключение',
+      result.status === 200 && result.data.exclusions.length === 0,
+    );
+
     result = await organizer.request('POST', `/api/boxes/${box2}/draw`, {});
     check('жеребьёвка без желаний не проходит', result.status === 409);
 
@@ -277,6 +345,19 @@ async function run() {
 
     result = await admin.request('POST', `/api/boxes/${box2}/draw`, {});
     check('администратор проводит жеребьёвку в чужой коробке', result.status === 200 && result.data.box.state === 'drawn');
+
+    console.log('\nДедлайн регистрации');
+    result = await organizer.request('POST', '/api/boxes', {
+      name: 'Просроченная',
+      autoDraw: false,
+      registrationDeadline: new Date(Date.now() - 86400000).toISOString(),
+    });
+    const lateBox = result.data.box.id;
+    const lateCode = result.data.box.code;
+    check('дедлайн сохраняется в коробке', Boolean(result.data.box.registrationDeadline));
+    result = await bob.request('POST', '/api/boxes/join', { code: lateCode });
+    check('после дедлайна присоединиться нельзя', result.status === 409);
+    await organizer.request('DELETE', `/api/boxes/${lateBox}`);
 
     console.log('\nАдмин-панель');
     result = await admin.request('GET', '/api/admin/overview');

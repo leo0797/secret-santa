@@ -11,6 +11,7 @@ const state = {
   box: null,
   admin: null,
   view: 'auth',
+  pendingJoin: null,
 };
 
 const app = document.getElementById('app');
@@ -20,13 +21,50 @@ const toasts = document.getElementById('toasts');
 const modalRoot = document.getElementById('modal-root');
 
 let chatPoller = null;
+let chatPollFn = null;
+let countdownTimer = null;
 
 function stopChatPolling() {
   if (chatPoller) {
     clearInterval(chatPoller);
     chatPoller = null;
   }
+  chatPollFn = null;
 }
+
+function stopCountdown() {
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+/**
+ * Опрос чата останавливается, когда вкладка скрыта, и сразу возобновляется
+ * при возвращении — лишние запросы не тратят батарею и трафик.
+ */
+function startChatPolling(poll) {
+  stopChatPolling();
+  chatPollFn = poll;
+  chatPoller = setInterval(() => {
+    if (!document.hidden) poll();
+  }, 5000);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!chatPollFn) return;
+  if (document.hidden) {
+    if (chatPoller) {
+      clearInterval(chatPoller);
+      chatPoller = null;
+    }
+    return;
+  }
+  chatPollFn();
+  chatPoller = setInterval(() => {
+    if (!document.hidden) chatPollFn();
+  }, 5000);
+});
 
 const esc = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (character) => {
@@ -76,6 +114,200 @@ function avatarHue(name) {
 
 function avatarStyle(name) {
   return `style="--avatar-hue:${avatarHue(name)}"`;
+}
+
+/* ------------------------------------------------------------------ */
+/* даты, ссылки и обратный отсчёт                                     */
+/* ------------------------------------------------------------------ */
+
+function parseDate(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatDate(value) {
+  const date = parseDate(value);
+  if (!date) return '';
+  return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function formatDateTime(value) {
+  const date = parseDate(value);
+  if (!date) return '';
+  return date.toLocaleString('ru-RU', {
+    day: 'numeric',
+    month: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function toLocalInput(value) {
+  const date = parseDate(value);
+  if (!date) return '';
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`;
+}
+
+function countdownParts(milliseconds) {
+  const total = Math.max(0, Math.floor(milliseconds / 1000));
+  return {
+    days: Math.floor(total / 86400),
+    hours: Math.floor((total % 86400) / 3600),
+    minutes: Math.floor((total % 3600) / 60),
+    seconds: total % 60,
+    total,
+  };
+}
+
+function countdownText(target) {
+  const parts = countdownParts(target.getTime() - Date.now());
+  if (parts.total <= 0) return 'время вышло';
+  if (parts.days > 0) return `${parts.days} д ${parts.hours} ч ${parts.minutes} мин`;
+  if (parts.hours > 0) return `${parts.hours} ч ${parts.minutes} мин ${parts.seconds} с`;
+  return `${parts.minutes} мин ${parts.seconds} с`;
+}
+
+function deadlineStrip(box) {
+  const isDrawn = box.state === 'drawn';
+  let target = null;
+  let label = '';
+  let icon = '⏳';
+
+  const registration = parseDate(box.registrationDeadline);
+  const exchange = parseDate(box.exchangeAt);
+
+  if (!isDrawn && registration && registration.getTime() > Date.now()) {
+    target = registration;
+    label = 'До конца регистрации';
+  } else if (exchange && exchange.getTime() > Date.now()) {
+    target = exchange;
+    label = 'До обмена подарками';
+    icon = '🎄';
+  } else {
+    return '';
+  }
+
+  return `
+    <div class="deadline-strip" id="deadline-strip" data-target="${esc(target.toISOString())}">
+      <span class="deadline-icon">${icon}</span>
+      <span class="deadline-label">${label}</span>
+      <strong class="deadline-value">${esc(countdownText(target))}</strong>
+      <span class="deadline-date muted small">${esc(formatDateTime(target.toISOString()))}</span>
+    </div>`;
+}
+
+function startCountdown() {
+  stopCountdown();
+  const element = document.getElementById('deadline-strip');
+  if (!element) return;
+  const target = parseDate(element.dataset.target);
+  if (!target) return;
+  const value = element.querySelector('.deadline-value');
+  if (!value) return;
+
+  const tick = () => {
+    value.textContent = countdownText(target);
+  };
+  tick();
+  countdownTimer = setInterval(tick, 1000);
+}
+
+/**
+ * Экранирует текст и превращает ссылки в кликабельные, не доверяя
+ * пользовательскому вводу. Разрешены только http(s)-адреса.
+ */
+function linkify(value) {
+  const text = String(value || '');
+  return esc(text).replace(/(https?:\/\/[^\s<]+)/g, (match) => {
+    const clean = match.replace(/[.,;:!?)]+$/, '');
+    const tail = match.slice(clean.length);
+    return `<a href="${clean}" target="_blank" rel="noopener noreferrer nofollow">${clean}</a>${tail}`;
+  });
+}
+
+function wishlistList(items) {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  return `<ul class="wishlist-view">${items
+    .map((item) => `<li>${linkify(item)}</li>`)
+    .join('')}</ul>`;
+}
+
+function wishlistRow(value = '', index = 0) {
+  return `
+    <div class="wishlist-row">
+      <input name="wishlist" maxlength="300" value="${esc(value)}" placeholder="Пункт ${index + 1}: подарок или ссылка">
+      <button type="button" class="icon-btn icon-btn-danger" data-remove-wishlist title="Удалить пункт" aria-label="Удалить пункт">✕</button>
+    </div>`;
+}
+
+function wishlistEditor(items = []) {
+  const list = Array.isArray(items) ? items.slice(0, 5) : [];
+  if (list.length === 0) list.push('');
+  return `
+    <div class="wishlist-editor" id="wishlist-editor">
+      <span class="field-label">Вишлист <em>до 5 пунктов</em></span>
+      <div class="wishlist-rows">${list.map((item, index) => wishlistRow(item, index)).join('')}</div>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-add-wishlist" ${
+        list.length >= 5 ? 'hidden' : ''
+      }>＋ Добавить пункт</button>
+    </div>`;
+}
+
+function bindWishlistEditor() {
+  const editor = document.getElementById('wishlist-editor');
+  if (!editor) return;
+  const rows = editor.querySelector('.wishlist-rows');
+  const addButton = editor.querySelector('#btn-add-wishlist');
+
+  const refresh = () => {
+    const count = rows.querySelectorAll('.wishlist-row').length;
+    if (addButton) addButton.hidden = count >= 5;
+    rows.querySelectorAll('.wishlist-row').forEach((row, index) => {
+      const input = row.querySelector('input');
+      if (input) input.placeholder = `Пункт ${index + 1}: подарок или ссылка`;
+    });
+  };
+
+  if (addButton) {
+    addButton.addEventListener('click', () => {
+      if (rows.querySelectorAll('.wishlist-row').length >= 5) return;
+      rows.insertAdjacentHTML(
+        'beforeend',
+        wishlistRow('', rows.querySelectorAll('.wishlist-row').length),
+      );
+      refresh();
+      const inputs = rows.querySelectorAll('input');
+      if (inputs.length) inputs[inputs.length - 1].focus();
+    });
+  }
+
+  rows.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-remove-wishlist]');
+    if (!button) return;
+    const row = button.closest('.wishlist-row');
+    if (row) row.remove();
+    if (rows.querySelectorAll('.wishlist-row').length === 0) {
+      rows.insertAdjacentHTML('beforeend', wishlistRow('', 0));
+    }
+    refresh();
+  });
+
+  refresh();
+}
+
+function readWishlist() {
+  return Array.from(document.querySelectorAll('#wishlist-editor input[name="wishlist"]'))
+    .map((input) => input.value.trim())
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+function inviteUrl(code) {
+  return `${location.origin}${location.pathname}#/join/${encodeURIComponent(code)}`;
 }
 
 function toast(message, type = 'info', duration = 4500) {
@@ -176,9 +408,22 @@ function updateNav() {
 
 async function renderRoute() {
   stopChatPolling();
+  stopCountdown();
   updateShell();
   updateNav();
   const hash = location.hash.slice(1) || '/';
+
+  const joinMatch = hash.match(/^\/join\/([a-zA-Z0-9]+)$/);
+  if (joinMatch) {
+    state.pendingJoin = joinMatch[1].toUpperCase();
+    if (!state.user) {
+      state.authMode = 'register';
+      renderAuth();
+      return;
+    }
+    await joinPendingBox();
+    return;
+  }
 
   if (!state.user) {
     renderAuth();
@@ -205,6 +450,35 @@ async function renderRoute() {
   } catch (error) {
     handleError(error);
   }
+}
+
+/**
+ * Присоединение по ссылке-приглашению. Код сохраняется, пока человек
+ * регистрируется, и применяется сразу после входа.
+ */
+async function joinPendingBox() {
+  const code = state.pendingJoin;
+  if (!code) return;
+  state.pendingJoin = null;
+  try {
+    const result = await api('/api/boxes/join', {
+      method: 'POST',
+      body: { code },
+    });
+    toast('Вы в коробке! Осталось загадать желание 🎁', 'success');
+    go(`#/box/${result.box.id}`);
+  } catch (error) {
+    toast(error.message || 'Не удалось присоединиться по ссылке', 'error');
+    go('#/');
+  }
+}
+
+async function afterAuth() {
+  if (state.pendingJoin) {
+    await joinPendingBox();
+    return;
+  }
+  go('#/');
 }
 
 function handleError(error) {
@@ -260,6 +534,17 @@ function renderAuth() {
       </div>
 
       <div class="auth-card card">
+        ${
+          state.pendingJoin
+            ? `<div class="invite-banner">
+                 <span class="invite-banner-icon">💌</span>
+                 <div>
+                   <strong>Вас пригласили в коробку</strong>
+                   <small>Код <b>${esc(state.pendingJoin)}</b> уже подставлен — войдите или зарегистрируйтесь, и мы добавим вас автоматически.</small>
+                 </div>
+               </div>`
+            : ''
+        }
         <div class="tabs" role="tablist">
           <button type="button" class="tab ${isLogin ? 'active' : ''}" data-mode="login">Вход</button>
           <button type="button" class="tab ${isLogin ? '' : 'active'}" data-mode="register">Регистрация</button>
@@ -333,7 +618,7 @@ function renderAuth() {
           isLogin ? `С возвращением, ${state.user.name}!` : `Добро пожаловать, ${state.user.name}!`,
           'success',
         );
-        go('#/');
+        await afterAuth();
       } catch (error) {
         toast(error.message, 'error');
       }
@@ -453,6 +738,16 @@ function boxCard(box) {
         <span>${isDrawn ? '🎉' : '✓'} ${box.confirmedCount} ${isDrawn ? 'готовы' : 'подтвердили'}</span>
       </div>
       <div class="progress" role="presentation"><span style="width:${progress}%"></span></div>
+      ${
+        box.state === 'collecting' && box.registrationDeadline
+          ? `<p class="box-card-deadline">⏳ Регистрация до ${esc(formatDateTime(box.registrationDeadline))}</p>`
+          : ''
+      }
+      ${
+        box.exchangeAt
+          ? `<p class="box-card-deadline">🎄 Обмен подарками ${esc(formatDate(box.exchangeAt))}</p>`
+          : ''
+      }
       <div class="box-card-foot">
         <button class="code-pill" data-copy="${esc(box.code)}" title="Скопировать код приглашения">
           <span class="code-pill-label">Код</span> ${esc(box.code)} <span class="copy-icon">⧉</span>
@@ -484,6 +779,17 @@ function openCreateBox() {
           <span>Бюджет подарка <em>необязательно</em></span>
           <input name="budget" maxlength="60" placeholder="до 1 500 ₽">
         </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Регистрация до <em>необязательно</em></span>
+            <input name="registrationDeadline" type="datetime-local">
+          </label>
+          <label class="field">
+            <span>Обмен подарками <em>необязательно</em></span>
+            <input name="exchangeAt" type="datetime-local">
+          </label>
+        </div>
+        <p class="hint">Если указать дату регистрации, автожеребьёвка пройдёт в этот момент даже без подтверждения всех участников.</p>
         <label class="switch-row">
           <input type="checkbox" name="autoDraw" checked>
           <span class="switch"></span>
@@ -512,6 +818,8 @@ function openCreateBox() {
             name: String(data.get('name') || '').trim(),
             description: String(data.get('description') || '').trim(),
             budget: String(data.get('budget') || '').trim(),
+            registrationDeadline: String(data.get('registrationDeadline') || ''),
+            exchangeAt: String(data.get('exchangeAt') || ''),
             autoDraw: data.get('autoDraw') === 'on',
           },
         });
@@ -618,9 +926,26 @@ async function renderBox(boxId) {
               </span>
               <span class="chip">👥 ${box.memberCount} ${membersWord(box.memberCount)}</span>
               ${box.budget ? `<span class="chip">💰 ${esc(box.budget)}</span>` : ''}
+              ${
+                !isDrawn && box.registrationDeadline
+                  ? `<span class="chip">⏳ Регистрация до ${esc(formatDateTime(box.registrationDeadline))}</span>`
+                  : ''
+              }
+              ${
+                box.exchangeAt
+                  ? `<span class="chip">🎄 Обмен ${esc(formatDate(box.exchangeAt))}</span>`
+                  : ''
+              }
               ${box.autoDraw && !isDrawn ? '<span class="chip">⚡ Автожеребьёвка</span>' : ''}
               ${box.isAdmin ? '<span class="chip chip-admin">🛡️ Режим администратора</span>' : ''}
             </div>
+            ${
+              box.organizers && box.organizers.length > 0
+                ? `<p class="organizer-line muted small">👑 Организаторы: ${box.organizers
+                    .map((organizer) => esc(organizer.name))
+                    .join(', ')}</p>`
+                : ''
+            }
           </div>
         </div>
         <div class="code-box">
@@ -629,8 +954,14 @@ async function renderBox(boxId) {
             ${esc(box.code)} <span class="copy-icon">⧉</span>
           </button>
           <span class="hint">Поделитесь кодом с коллегами</span>
+          <div class="invite-actions">
+            <button class="btn btn-ghost btn-sm" id="btn-copy-link">🔗 Ссылка</button>
+            <button class="btn btn-ghost btn-sm" id="btn-show-qr">▦ QR-код</button>
+          </div>
         </div>
       </header>
+
+      ${deadlineStrip(box)}
 
       <div class="box-layout">
         <div class="box-main">
@@ -721,13 +1052,15 @@ function wishSection(data) {
       </div>
       <p class="muted">Его увидит только ваш Тайный Санта — и только после жеребьёвки. Чем конкретнее желание, тем проще угодить.</p>
       <label class="sr-only" for="wish-input">Ваше желание</label>
-      <textarea id="wish-input" class="wish-input" rows="5" maxlength="1000" placeholder="Например: тёплый плед, книга про космос, сертификат в кофейню или что-то handmade…">${esc(
+      <textarea id="wish-input" class="wish-input" rows="4" maxlength="1000" placeholder="Например: тёплый плед, книга про космос, сертификат в кофейню или что-то handmade…">${esc(
         me.wish,
       )}</textarea>
       <div class="wish-meta">
         <span id="wish-counter">${me.wish.length} / 1000</span>
         <span class="hint">${box.budget ? `Ориентир по бюджету: ${esc(box.budget)}` : 'Без строгого бюджета'}</span>
       </div>
+      ${wishlistEditor(me.wishlist)}
+      <p class="hint">Ссылки в вишлисте станут кликабельными для вашего Санты.</p>
       ${
         me.confirmed
           ? '<p class="wish-note">Вы уже подтвердили выбор. Если измените текст — подтверждение сбросится, и автожеребьёвка подождёт вас.</p>'
@@ -777,16 +1110,38 @@ function drawnSection(data) {
         <div class="ward-name">🎅 ${esc(me.assigned.name)}</div>
         <div class="ward-wish">
           <span class="ward-wish-label">Желание</span>
-          <p>${esc(me.assigned.wish)}</p>
+          <p>${esc(me.assigned.wish) || '<span class="muted">Желание не указано</span>'}</p>
+          ${wishlistList(me.assigned.wishlist)}
+          ${
+            me.assigned.wishUpdatedAt
+              ? `<span class="wish-updated">обновлено ${esc(formatDateTime(me.assigned.wishUpdatedAt))}</span>`
+              : ''
+          }
         </div>
         ${box.budget ? `<p class="ward-budget">💰 Бюджет: ${esc(box.budget)}</p>` : ''}
         <p class="ward-note">Сохраняйте интригу — подарок должен остаться анонимным.</p>
       </div>
     </section>
 
-    <details class="card details-card">
-      <summary>Моё желание</summary>
-      <p>${esc(me.wish) || '<span class="muted">Желание не указано</span>'}</p>
+    <details class="card details-card" id="my-wish-edit">
+      <summary>Моё желание и вишлист</summary>
+      <form class="form wish-edit-form" id="edit-wish-form">
+        <label class="sr-only" for="wish-input">Ваше желание</label>
+        <textarea id="wish-input" class="wish-input" rows="4" maxlength="1000" placeholder="Например: тёплый плед, книга про космос…">${esc(
+          me.wish,
+        )}</textarea>
+        <div class="wish-meta">
+          <span id="wish-counter">${me.wish.length} / 1000</span>
+          <span class="hint">Изменения сразу увидит ваш Тайный Санта.</span>
+        </div>
+        ${wishlistEditor(me.wishlist)}
+        ${
+          me.wishUpdatedAt
+            ? `<p class="hint">Последнее обновление: ${esc(formatDateTime(me.wishUpdatedAt))}</p>`
+            : ''
+        }
+        <button class="btn btn-primary btn-sm" type="submit">Сохранить изменения</button>
+      </form>
     </details>`;
 }
 
@@ -966,10 +1321,9 @@ function bindChat(data) {
   describe();
   load({ reset: true }).catch(handleError);
 
-  chatPoller = setInterval(() => {
-    if (document.hidden) return;
+  startChatPolling(() => {
     load().catch(() => {});
-  }, 5000);
+  });
 }
 
 function assignmentsSection(assignments) {
@@ -1003,6 +1357,20 @@ function assignmentsSection(assignments) {
 function managePanel(data) {
   const { box } = data;
   const isDrawn = box.state === 'drawn';
+  const exclusions = data.exclusions || [];
+  const unconfirmed = data.unconfirmed || [];
+  const organizerIds = new Set((box.organizers || []).map((organizer) => organizer.id));
+  const eligibleOrganizers = data.members.filter((member) => !organizerIds.has(member.id));
+
+  const memberOptions = (selected = null) =>
+    data.members
+      .map(
+        (member) =>
+          `<option value="${member.id}" ${member.id === selected ? 'selected' : ''}>${esc(
+            member.name,
+          )}</option>`,
+      )
+      .join('');
 
   return `
     <section class="card panel manage-panel">
@@ -1032,6 +1400,22 @@ function managePanel(data) {
         }
       </div>
 
+      ${
+        !isDrawn
+          ? `<div class="manage-section" id="unconfirmed-block">
+              <h3>Ещё не подтвердили</h3>
+              ${
+                unconfirmed.length
+                  ? `<p class="muted small">${unconfirmed
+                      .map((member) => esc(member.name))
+                      .join(', ')}</p>
+                     <button class="btn btn-ghost btn-sm" id="btn-remind">📋 Скопировать напоминание</button>`
+                  : '<p class="hint">Все участники подтвердили выбор — можно проводить жеребьёвку.</p>'
+              }
+            </div>`
+          : ''
+      }
+
       <label class="switch-row switch-compact">
         <input type="checkbox" id="toggle-auto" ${box.autoDraw ? 'checked' : ''} ${
           isDrawn ? 'disabled' : ''
@@ -1042,6 +1426,83 @@ function managePanel(data) {
           <small>Запустить, когда все подтвердят</small>
         </span>
       </label>
+
+      <div class="manage-section">
+        <h3>Исключения</h3>
+        <p class="muted small">Пары, которые не должны дарить друг другу: супруги, родственники, начальник и подчинённый.</p>
+        ${
+          exclusions.length
+            ? `<ul class="exclusion-list">
+                ${exclusions
+                  .map(
+                    (pair) => `
+                    <li>
+                      <span>${esc(pair.aName)} <span class="muted">↔</span> ${esc(pair.bName)}</span>
+                      ${
+                        isDrawn
+                          ? ''
+                          : `<button class="icon-btn icon-btn-danger" data-remove-exclusion="${pair.aId}:${pair.bId}" title="Убрать исключение" aria-label="Убрать исключение">✕</button>`
+                      }
+                    </li>`,
+                  )
+                  .join('')}
+              </ul>`
+            : '<p class="hint">Исключений нет.</p>'
+        }
+        ${
+          !isDrawn && data.members.length >= 2
+            ? `<div class="inline-form exclusion-form">
+                <select id="exclusion-a" aria-label="Первый участник">${memberOptions(
+                  data.members[0] ? data.members[0].id : null,
+                )}</select>
+                <span class="muted">↔</span>
+                <select id="exclusion-b" aria-label="Второй участник">${memberOptions(
+                  data.members[1] ? data.members[1].id : null,
+                )}</select>
+                <button class="btn btn-ghost btn-sm" id="btn-add-exclusion">Добавить</button>
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="manage-section">
+        <h3>Соорганизаторы</h3>
+        <p class="muted small">Помогают вести коробку и тоже видят карту назначений.</p>
+        <ul class="organizer-list">
+          ${(box.organizers || [])
+            .map(
+              (organizer) => `
+              <li>
+                <span>${esc(organizer.name)}${
+                  organizer.isPrimary ? ' <span class="muted">· создатель</span>' : ''
+                }</span>
+                ${
+                  organizer.isPrimary
+                    ? ''
+                    : `<button class="icon-btn icon-btn-danger" data-remove-organizer="${organizer.id}" title="Снять с роли" aria-label="Снять ${esc(
+                        organizer.name,
+                      )} с роли соорганизатора">✕</button>`
+                }
+              </li>`,
+            )
+            .join('')}
+        </ul>
+        ${
+          eligibleOrganizers.length
+            ? `<div class="inline-form">
+                <select id="organizer-select" aria-label="Новый соорганизатор">
+                  ${eligibleOrganizers
+                    .map(
+                      (member) =>
+                        `<option value="${member.id}">${esc(member.name)}</option>`,
+                    )
+                    .join('')}
+                </select>
+                <button class="btn btn-ghost btn-sm" id="btn-add-organizer">Назначить</button>
+              </div>`
+            : ''
+        }
+      </div>
 
       <div class="manage-actions">
         <button class="btn btn-ghost btn-sm" id="btn-settings">Настройки</button>
@@ -1070,6 +1531,21 @@ function bindBoxPage(data) {
     button.addEventListener('click', () => copyText(button.dataset.copy));
   });
 
+  const copyLinkButton = document.getElementById('btn-copy-link');
+  if (copyLinkButton) {
+    copyLinkButton.addEventListener('click', () => {
+      copyText(inviteUrl(box.code), 'Ссылка-приглашение скопирована');
+    });
+  }
+
+  const qrButton = document.getElementById('btn-show-qr');
+  if (qrButton) {
+    qrButton.addEventListener('click', () => openInviteModal(box));
+  }
+
+  startCountdown();
+  bindWishlistEditor();
+
   if (box.state !== 'drawn' && me.joined) {
     const textarea = document.getElementById('wish-input');
     const counter = document.getElementById('wish-counter');
@@ -1097,7 +1573,7 @@ function bindBoxPage(data) {
           try {
             await api(`/api/boxes/${box.id}/wish`, {
               method: 'POST',
-              body: { wish },
+              body: { wish, wishlist: readWishlist() },
             });
             toast('Черновик сохранён', 'success');
             await renderBox(box.id);
@@ -1119,7 +1595,7 @@ function bindBoxPage(data) {
           try {
             const result = await api(`/api/boxes/${box.id}/confirm`, {
               method: 'POST',
-              body: { wish },
+              body: { wish, wishlist: readWishlist() },
             });
             if (result.autoDrawn) {
               burstConfetti(150);
@@ -1134,6 +1610,37 @@ function bindBoxPage(data) {
         });
       });
     }
+  }
+
+  const editWishForm = document.getElementById('edit-wish-form');
+  if (editWishForm) {
+    const textarea = editWishForm.querySelector('#wish-input');
+    const counter = editWishForm.querySelector('#wish-counter');
+    const updateCounter = () => {
+      if (textarea && counter) counter.textContent = `${textarea.value.length} / 1000`;
+    };
+    if (textarea) {
+      textarea.addEventListener('input', updateCounter);
+      updateCounter();
+    }
+
+    editWishForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const wish = textarea.value.trim();
+      const submit = editWishForm.querySelector('button[type="submit"]');
+      await withBusy(submit, async () => {
+        try {
+          await api(`/api/boxes/${box.id}/wish`, {
+            method: 'POST',
+            body: { wish, wishlist: readWishlist() },
+          });
+          toast('Желание обновлено — Санта увидит изменения', 'success');
+          await renderBox(box.id);
+        } catch (error) {
+          handleError(error);
+        }
+      });
+    });
   }
 
   const revealButton = document.getElementById('btn-reveal');
@@ -1152,7 +1659,7 @@ function bindBoxPage(data) {
       const confirmed = await confirmDialog({
         title: 'Провести жеребьёвку?',
         message:
-          'Каждый участник получит подопечного, и состав коробки будет зафиксирован. Изменить желания или исключить участников после этого нельзя.',
+          'Каждый участник получит подопечного, состав коробки и исключения будут зафиксированы. Дописать желание после жеребьёвки можно будет — Санта увидит изменения.',
         confirmText: 'Провести жеребьёвку',
       });
       if (!confirmed) return;
@@ -1191,6 +1698,87 @@ function bindBoxPage(data) {
       }
     });
   }
+
+  const remindButton = document.getElementById('btn-remind');
+  if (remindButton) {
+    remindButton.addEventListener('click', () => {
+      const names = (data.unconfirmed || []).map((member) => member.name);
+      const message =
+        `Привет! Напоминаю про «${box.name}»: осталось подтвердить выбор — ${names.join(', ')}. ` +
+        `Зайдите на сайт и подтвердите желание: ${inviteUrl(box.code)}`;
+      copyText(message, 'Напоминание скопировано — вставьте его в рабочий чат');
+    });
+  }
+
+  const addExclusionButton = document.getElementById('btn-add-exclusion');
+  if (addExclusionButton) {
+    addExclusionButton.addEventListener('click', async () => {
+      const aId = Number(document.getElementById('exclusion-a').value);
+      const bId = Number(document.getElementById('exclusion-b').value);
+      if (aId === bId) {
+        toast('Выберите двух разных участников', 'error');
+        return;
+      }
+      await withBusy(addExclusionButton, async () => {
+        try {
+          await api(`/api/boxes/${box.id}/exclusions`, {
+            method: 'POST',
+            body: { aId, bId },
+          });
+          toast('Исключение добавлено', 'success');
+          await renderBox(box.id);
+        } catch (error) {
+          handleError(error);
+        }
+      });
+    });
+  }
+
+  app.querySelectorAll('[data-remove-exclusion]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const [aId, bId] = button.dataset.removeExclusion.split(':').map(Number);
+      try {
+        await api(`/api/boxes/${box.id}/exclusions/${aId}/${bId}`, { method: 'DELETE' });
+        toast('Исключение убрано', 'info');
+        await renderBox(box.id);
+      } catch (error) {
+        handleError(error);
+      }
+    });
+  });
+
+  const addOrganizerButton = document.getElementById('btn-add-organizer');
+  if (addOrganizerButton) {
+    addOrganizerButton.addEventListener('click', async () => {
+      const select = document.getElementById('organizer-select');
+      const userId = Number(select.value);
+      await withBusy(addOrganizerButton, async () => {
+        try {
+          await api(`/api/boxes/${box.id}/organizers`, {
+            method: 'POST',
+            body: { userId },
+          });
+          toast('Соорганизатор назначен', 'success');
+          await renderBox(box.id);
+        } catch (error) {
+          handleError(error);
+        }
+      });
+    });
+  }
+
+  app.querySelectorAll('[data-remove-organizer]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const userId = Number(button.dataset.removeOrganizer);
+      try {
+        await api(`/api/boxes/${box.id}/organizers/${userId}`, { method: 'DELETE' });
+        toast('Соорганизатор снят с роли', 'info');
+        await renderBox(box.id);
+      } catch (error) {
+        handleError(error);
+      }
+    });
+  });
 
   app.querySelectorAll('[data-remove]').forEach((button) => {
     button.addEventListener('click', async () => {
@@ -1300,6 +1888,21 @@ function openBoxSettings(data) {
           <span>Бюджет подарка</span>
           <input name="budget" maxlength="60" value="${esc(box.budget)}" placeholder="до 1 500 ₽">
         </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Регистрация до</span>
+            <input name="registrationDeadline" type="datetime-local" value="${esc(
+              toLocalInput(box.registrationDeadline),
+            )}" ${box.state === 'drawn' ? 'disabled' : ''}>
+          </label>
+          <label class="field">
+            <span>Обмен подарками</span>
+            <input name="exchangeAt" type="datetime-local" value="${esc(
+              toLocalInput(box.exchangeAt),
+            )}">
+          </label>
+        </div>
+        <p class="hint">Дедлайн регистрации запускает автожеребьёвку, даже если кто-то не подтвердил выбор.</p>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close>Отмена</button>
           <button type="submit" class="btn btn-primary">Сохранить</button>
@@ -1314,14 +1917,18 @@ function openBoxSettings(data) {
     const submit = form.querySelector('button[type="submit"]');
     await withBusy(submit, async () => {
       try {
-        await api(`/api/boxes/${box.id}`, {
-          method: 'PATCH',
-          body: {
-            name: String(formData.get('name') || '').trim(),
-            description: String(formData.get('description') || '').trim(),
-            budget: String(formData.get('budget') || '').trim(),
-          },
-        });
+        const body = {
+          name: String(formData.get('name') || '').trim(),
+          description: String(formData.get('description') || '').trim(),
+          budget: String(formData.get('budget') || '').trim(),
+        };
+        if (formData.has('registrationDeadline')) {
+          body.registrationDeadline = String(formData.get('registrationDeadline') || '');
+        }
+        if (formData.has('exchangeAt')) {
+          body.exchangeAt = String(formData.get('exchangeAt') || '');
+        }
+        await api(`/api/boxes/${box.id}`, { method: 'PATCH', body });
         closeModal();
         toast('Настройки сохранены', 'success');
         await renderBox(box.id);
@@ -1329,6 +1936,54 @@ function openBoxSettings(data) {
         toast(error.message, 'error');
       }
     });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* приглашение: ссылка и QR-код                                       */
+/* ------------------------------------------------------------------ */
+
+function openInviteModal(box) {
+  const url = inviteUrl(box.code);
+  const dialog = openModal({
+    title: 'Пригласить в коробку',
+    subtitle: 'Покажите QR-код на экране в офисе или отправьте ссылку — человек сразу попадёт к регистрации.',
+    content: `
+      <div class="invite-modal">
+        <div class="qr-slot" id="qr-slot"></div>
+        <label class="field">
+          <span>Ссылка-приглашение</span>
+          <input id="invite-url" readonly value="${esc(url)}">
+        </label>
+        <p class="invite-code muted">Код: <strong>${esc(box.code)}</strong></p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close>Закрыть</button>
+          <button type="button" class="btn btn-primary" id="btn-copy-invite">Скопировать ссылку</button>
+        </div>
+      </div>`,
+  });
+
+  const slot = dialog.querySelector('#qr-slot');
+  try {
+    if (typeof qrcode === 'function') {
+      const qr = qrcode(0, 'M');
+      qr.addData(url);
+      qr.make();
+      slot.innerHTML = qr.createSvgTag({
+        cellSize: 5,
+        margin: 2,
+        scalable: true,
+        alt: 'QR-код приглашения в коробку',
+      });
+    }
+  } catch {
+    slot.textContent = 'QR-код недоступен';
+  }
+
+  const input = dialog.querySelector('#invite-url');
+  input.addEventListener('focus', () => input.select());
+  dialog.querySelector('#btn-copy-invite').addEventListener('click', () => {
+    copyText(url, 'Ссылка-приглашение скопирована');
   });
 }
 
@@ -1565,7 +2220,7 @@ function confirmDialog({ title, message, confirmText = 'Подтвердить',
   });
 }
 
-async function copyText(value) {
+async function copyText(value, message) {
   const code = String(value || '');
   try {
     await navigator.clipboard.writeText(code);
@@ -1583,7 +2238,7 @@ async function copyText(value) {
     }
     helper.remove();
   }
-  toast(`Код ${code} скопирован`, 'success', 2600);
+  toast(message || `Код ${code} скопирован`, 'success', 3000);
 }
 
 /* ------------------------------------------------------------------ */

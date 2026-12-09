@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 
 # Нужен Node.js 24+: приложение использует встроенный модуль node:sqlite.
-FROM node:24-slim
+# Тег закреплён, чтобы обновление базового образа не ломало сборку неожиданно.
+FROM node:24.22.3-slim
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
@@ -11,10 +12,11 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # У приложения нет npm-зависимостей — достаточно скопировать исходники.
-COPY . .
+# Владелец — штатный пользователь `node`, поэтому не нужен chown -R.
+COPY --chown=node:node . .
 
-# Каталог для базы и admin-credentials.txt. `node` — штатный пользователь образа.
-RUN mkdir -p /data && chown -R node:node /data /app
+# Каталог для базы и admin-credentials.txt.
+RUN mkdir -p /data && chown node:node /data
 
 USER node
 

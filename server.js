@@ -10,6 +10,7 @@ const {
   SESSION_COOKIE,
   SESSION_TTL_MS,
   hashPassword,
+  hashPasswordSync,
   verifyPassword,
   randomToken,
   hashToken,
@@ -18,7 +19,17 @@ const {
   makeInviteCode,
 } = require('./lib/auth');
 const { HttpError, sendJson, readJsonBody, parseCookies, clientIp } = require('./lib/http');
-const { getBox, getMembers, drawAssignments, tryAutoDraw, getPlainAssignments } = require('./lib/game');
+const {
+  getBox,
+  getMembers,
+  getOrganizers,
+  isManager,
+  listExclusions,
+  drawAssignments,
+  tryAutoDraw,
+  runDueDraws,
+  getPlainAssignments,
+} = require('./lib/game');
 const chat = require('./lib/chat');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -30,7 +41,7 @@ const ALLOWED_HOSTS = (process.env.SANTA_ALLOWED_HOSTS || '')
   .map((value) => value.trim().toLowerCase())
   .filter(Boolean);
 
-const DUMMY = hashPassword('timing-equalizer-not-a-real-password');
+const DUMMY = hashPasswordSync('timing-equalizer-not-a-real-password');
 const DUMMY_SALT = DUMMY.salt;
 const DUMMY_HASH = DUMMY.hash;
 
@@ -117,6 +128,50 @@ function normalizeCode(value) {
     .slice(0, 12);
 }
 
+function wishlistItems(value, field = 'Вишлист') {
+  if (value === undefined) return undefined;
+  let items;
+  if (Array.isArray(value)) items = value;
+  else if (typeof value === 'string') items = value.split('\n');
+  else throw new HttpError(400, `${field}: ожидается список строк`);
+
+  const result = [];
+  for (const item of items) {
+    if (typeof item !== 'string') throw new HttpError(400, `${field}: ожидается список строк`);
+    const line = item.trim();
+    if (!line) continue;
+    if (line.length > 300) throw new HttpError(400, `${field}: каждый пункт не длиннее 300 символов`);
+    result.push(line);
+  }
+  if (result.length > 5) throw new HttpError(400, `${field}: не более 5 пунктов`);
+  return result;
+}
+
+function wishlistFromDb(value) {
+  return String(value || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+function wishlistToDb(items) {
+  return (items || []).join('\n');
+}
+
+function optionalDate(value, field) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return '';
+  if (typeof value !== 'string') throw new HttpError(400, `${field}: ожидается дата`);
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw new HttpError(400, `${field}: некорректная дата`);
+  return date.toISOString();
+}
+
+function isBoxManager(box, user) {
+  return Boolean(box && user && isManager(box, user.id, user.role));
+}
+
 function currentUser(req) {
   const cookies = parseCookies(req.headers.cookie || '');
   const token = cookies[SESSION_COOKIE];
@@ -186,10 +241,12 @@ function summaryFromRow(row, userId) {
     confirmedCount: row.confirmed_count,
     wishCount: row.wish_count,
     unread: row.unread || 0,
-    isOrganizer: row.organizer_id === userId,
+    isOrganizer: row.is_organizer === undefined ? row.organizer_id === userId : Boolean(row.is_organizer),
     joined: row.is_member > 0,
     createdAt: row.created_at,
     drawnAt: row.drawn_at,
+    registrationDeadline: row.registration_deadline || '',
+    exchangeAt: row.exchange_at || '',
   };
 }
 
@@ -206,13 +263,28 @@ function listBoxesFor(user) {
               AND cm.id > COALESCE((
                 SELECT cr.last_read_id FROM chat_reads cr
                 WHERE cr.box_id = b.id AND cr.user_id = ? AND cr.thread_santa_id = cm.santa_id
-              ), 0)) AS unread
+              ), 0)) AS unread,
+         (b.organizer_id = ? OR EXISTS (
+            SELECT 1 FROM box_organizers bo WHERE bo.box_id = b.id AND bo.user_id = ?
+         )) AS is_organizer
        FROM boxes b JOIN users u ON u.id = b.organizer_id
        WHERE b.organizer_id = ?
           OR EXISTS (SELECT 1 FROM memberships m WHERE m.box_id = b.id AND m.user_id = ?)
+          OR EXISTS (SELECT 1 FROM box_organizers bo WHERE bo.box_id = b.id AND bo.user_id = ?)
        ORDER BY b.created_at DESC`,
     )
-    .all(user.id, user.id, user.id, user.id, user.id, user.id, user.id);
+    .all(
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+      user.id,
+    );
   return rows.map((row) => summaryFromRow(row, user.id));
 }
 
@@ -221,9 +293,12 @@ function boxView(boxId, user) {
   if (!box) throw new HttpError(404, 'Коробка не найдена');
 
   const myMembership = membership(boxId, user.id);
-  const isOrganizer = box.organizer_id === user.id;
+  const managers = getOrganizers(boxId);
+  const managerIds = new Set(managers.map((manager) => manager.id));
+  const isOrganizer = managerIds.has(user.id);
   const isAdmin = user.role === 'admin';
   const canManage = isOrganizer || isAdmin;
+  const isPrimaryOrganizer = box.organizer_id === user.id;
 
   if (!myMembership && !canManage) {
     throw new HttpError(403, 'Вы не участвуете в этой коробке');
@@ -246,7 +321,15 @@ function boxView(boxId, user) {
   let assigned = null;
   if (box.state === 'drawn' && myMembership && myMembership.assigned_to) {
     const ward = byId.get(myMembership.assigned_to);
-    if (ward) assigned = { id: ward.user_id, name: ward.name, wish: ward.wish };
+    if (ward) {
+      assigned = {
+        id: ward.user_id,
+        name: ward.name,
+        wish: ward.wish,
+        wishlist: wishlistFromDb(ward.wishlist),
+        wishUpdatedAt: ward.wish_updated_at || null,
+      };
+    }
   }
 
   return {
@@ -259,6 +342,11 @@ function boxView(boxId, user) {
       budget: box.budget,
       autoDraw: Boolean(box.auto_draw),
       organizer: { id: box.organizer_id, name: box.organizer_name },
+      organizers: managers.map((manager) => ({
+        id: manager.id,
+        name: manager.name,
+        isPrimary: Boolean(manager.is_primary),
+      })),
       memberCount: members.length,
       confirmedCount,
       wishCount,
@@ -266,14 +354,19 @@ function boxView(boxId, user) {
       canDraw,
       drawBlockReason,
       isOrganizer,
+      isPrimaryOrganizer,
       isAdmin,
       canManage,
       createdAt: box.created_at,
       drawnAt: box.drawn_at,
+      registrationDeadline: box.registration_deadline || '',
+      exchangeAt: box.exchange_at || '',
     },
     me: {
       joined: Boolean(myMembership),
       wish: myMembership ? myMembership.wish : '',
+      wishlist: myMembership ? wishlistFromDb(myMembership.wishlist) : [],
+      wishUpdatedAt: myMembership ? myMembership.wish_updated_at || null : null,
       confirmed: Boolean(myMembership && myMembership.confirmed),
       assigned,
       chats: myMembership ? chat.listChats(boxId, user.id) : [],
@@ -283,9 +376,17 @@ function boxView(boxId, user) {
       name: member.name,
       confirmed: Boolean(member.confirmed),
       hasWish: Boolean(member.wish.trim()),
-      isOrganizer: member.user_id === box.organizer_id,
+      wishUpdatedAt: member.wish_updated_at || null,
+      isOrganizer: managerIds.has(member.user_id),
+      isPrimaryOrganizer: member.user_id === box.organizer_id,
       joinedAt: member.joined_at,
     })),
+    unconfirmed: canManage
+      ? members
+          .filter((member) => !member.confirmed)
+          .map((member) => ({ id: member.user_id, name: member.name }))
+      : null,
+    exclusions: canManage ? listExclusions(boxId) : null,
     assignments: canManage && box.state === 'drawn' ? getPlainAssignments(boxId) : null,
   };
 }
@@ -293,7 +394,7 @@ function boxView(boxId, user) {
 function requireManager(boxId, user) {
   const box = getBox(boxId);
   if (!box) throw new HttpError(404, 'Коробка не найдена');
-  if (box.organizer_id !== user.id && user.role !== 'admin') {
+  if (!isBoxManager(box, user)) {
     throw new HttpError(403, 'Это действие доступно только организатору коробки');
   }
   return box;
@@ -320,7 +421,7 @@ async function register(ctx) {
   const exists = db.prepare('SELECT 1 FROM users WHERE login = ?').get(login);
   if (exists) throw new HttpError(409, 'Этот логин уже занят');
 
-  const { salt, hash } = hashPassword(password);
+  const { salt, hash } = await hashPassword(password);
   const createdAt = nowIso();
   const info = db
     .prepare(
@@ -345,9 +446,12 @@ async function login(ctx) {
     .get(loginName);
 
   // Сравнение с «пустышкой» выравнивает время ответа: нельзя понять, существует ли логин.
-  const passwordOk = row
-    ? verifyPassword(password, row.salt, row.password_hash)
-    : (verifyPassword(password, DUMMY_SALT, DUMMY_HASH), false);
+  let passwordOk = false;
+  if (row) {
+    passwordOk = await verifyPassword(password, row.salt, row.password_hash);
+  } else {
+    await verifyPassword(password, DUMMY_SALT, DUMMY_HASH);
+  }
 
   if (!row || !passwordOk) {
     noteLoginFailure(key);
@@ -387,20 +491,37 @@ async function createBox(ctx) {
   });
   const budget = text(ctx.body.budget || '', { field: 'Бюджет', min: 0, max: 60 });
   const autoDraw = ctx.body.autoDraw === undefined ? true : Boolean(ctx.body.autoDraw);
+  const registrationDeadline = optionalDate(ctx.body.registrationDeadline, 'Регистрация до') || '';
+  const exchangeAt = optionalDate(ctx.body.exchangeAt, 'Дата вручения') || '';
   const code = uniqueInviteCode();
   const createdAt = nowIso();
 
   const boxId = tx(() => {
     const info = db
       .prepare(
-        `INSERT INTO boxes (name, description, code, organizer_id, state, budget, auto_draw, created_at)
-         VALUES (?, ?, ?, ?, 'collecting', ?, ?, ?)`,
+        `INSERT INTO boxes
+           (name, description, code, organizer_id, state, budget, auto_draw,
+            registration_deadline, exchange_at, created_at)
+         VALUES (?, ?, ?, ?, 'collecting', ?, ?, ?, ?, ?)`,
       )
-      .run(name, description, code, user.id, budget, autoDraw ? 1 : 0, createdAt);
+      .run(
+        name,
+        description,
+        code,
+        user.id,
+        budget,
+        autoDraw ? 1 : 0,
+        registrationDeadline,
+        exchangeAt,
+        createdAt,
+      );
     const id = Number(info.lastInsertRowid);
     db.prepare(
       'INSERT INTO memberships (box_id, user_id, wish, confirmed, joined_at) VALUES (?, ?, ?, 0, ?)',
     ).run(id, user.id, '', createdAt);
+    db.prepare(
+      'INSERT OR IGNORE INTO box_organizers (box_id, user_id, added_at) VALUES (?, ?, ?)',
+    ).run(id, user.id, createdAt);
     return id;
   });
 
@@ -426,6 +547,9 @@ async function joinBox(ctx) {
   }
   if (box.state !== 'collecting') {
     throw new HttpError(409, 'В этой коробке уже прошла жеребьёвка, присоединиться нельзя');
+  }
+  if (box.registration_deadline && new Date(box.registration_deadline).getTime() <= Date.now()) {
+    throw new HttpError(409, 'Регистрация в этой коробке уже закончилась');
   }
 
   const count = db
@@ -470,6 +594,14 @@ async function updateBox(ctx) {
     updates.push('auto_draw = ?');
     values.push(ctx.body.autoDraw ? 1 : 0);
   }
+  if (ctx.body.registrationDeadline !== undefined) {
+    updates.push('registration_deadline = ?');
+    values.push(optionalDate(ctx.body.registrationDeadline, 'Регистрация до'));
+  }
+  if (ctx.body.exchangeAt !== undefined) {
+    updates.push('exchange_at = ?');
+    values.push(optionalDate(ctx.body.exchangeAt, 'Дата вручения'));
+  }
   if (updates.length === 0) throw new HttpError(400, 'Нет полей для обновления');
 
   values.push(box.id);
@@ -490,14 +622,19 @@ async function saveWish(ctx) {
   if (!box) throw new HttpError(404, 'Коробка не найдена');
   const member = membership(box.id, user.id);
   if (!member) throw new HttpError(403, 'Вы не участвуете в этой коробке');
-  if (box.state !== 'collecting') {
-    throw new HttpError(409, 'Жеребьёвка уже прошла — желание изменить нельзя');
-  }
 
-  const wish = text(ctx.body.wish, { field: 'Желание', min: 0, max: 1000 });
+  const wish = ctx.body.wish === undefined
+    ? member.wish
+    : text(ctx.body.wish, { field: 'Желание', min: 0, max: 1000 });
+  const wishlist = ctx.body.wishlist === undefined
+    ? wishlistFromDb(member.wishlist)
+    : wishlistItems(ctx.body.wishlist);
+
   db.prepare(
-    'UPDATE memberships SET wish = ?, confirmed = 0 WHERE box_id = ? AND user_id = ?',
-  ).run(wish, box.id, user.id);
+    `UPDATE memberships
+     SET wish = ?, wishlist = ?, wish_updated_at = ?, confirmed = CASE WHEN ? = 'collecting' THEN 0 ELSE confirmed END
+     WHERE box_id = ? AND user_id = ?`,
+  ).run(wish, wishlistToDb(wishlist), nowIso(), box.state, box.id, user.id);
 
   sendJson(ctx.res, 200, boxView(box.id, user));
 }
@@ -512,14 +649,18 @@ async function confirmWish(ctx) {
     throw new HttpError(409, 'Жеребьёвка уже прошла');
   }
 
-  if (ctx.body.wish !== undefined) {
-    const wish = text(ctx.body.wish, { field: 'Желание', min: 0, max: 1000 });
+  if (ctx.body.wish !== undefined || ctx.body.wishlist !== undefined) {
+    const wish = ctx.body.wish !== undefined
+      ? text(ctx.body.wish, { field: 'Желание', min: 0, max: 1000 })
+      : member.wish;
     if (!wish) throw new HttpError(400, 'Сначала напишите, что хотите получить в подарок');
-    db.prepare('UPDATE memberships SET wish = ?, confirmed = 0 WHERE box_id = ? AND user_id = ?').run(
-      wish,
-      box.id,
-      user.id,
-    );
+    const wishlist = ctx.body.wishlist !== undefined
+      ? wishlistItems(ctx.body.wishlist)
+      : wishlistFromDb(member.wishlist);
+    db.prepare(
+      `UPDATE memberships SET wish = ?, wishlist = ?, wish_updated_at = ?, confirmed = 0
+       WHERE box_id = ? AND user_id = ?`,
+    ).run(wish, wishlistToDb(wishlist), nowIso(), box.id, user.id);
   }
 
   const fresh = membership(box.id, user.id);
@@ -556,6 +697,7 @@ async function leaveBox(ctx) {
   const member = membership(box.id, user.id);
   if (!member) throw new HttpError(404, 'Вы не участник этой коробки');
   db.prepare('DELETE FROM memberships WHERE box_id = ? AND user_id = ?').run(box.id, user.id);
+  db.prepare('DELETE FROM box_organizers WHERE box_id = ? AND user_id = ?').run(box.id, user.id);
   sendJson(ctx.res, 200, { ok: true });
 }
 
@@ -572,6 +714,7 @@ async function removeMember(ctx) {
     throw new HttpError(409, 'Нельзя исключить организатора коробки');
   }
   db.prepare('DELETE FROM memberships WHERE box_id = ? AND user_id = ?').run(box.id, targetId);
+  db.prepare('DELETE FROM box_organizers WHERE box_id = ? AND user_id = ?').run(box.id, targetId);
   sendJson(ctx.res, 200, boxView(box.id, user));
 }
 
@@ -580,6 +723,81 @@ async function regenerateCode(ctx) {
   const box = requireManager(ctx.params.id, user);
   const code = uniqueInviteCode();
   db.prepare('UPDATE boxes SET code = ? WHERE id = ?').run(code, box.id);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function addOrganizer(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  const targetId = Number(ctx.body.userId);
+  if (!Number.isInteger(targetId)) throw new HttpError(400, 'Некорректный участник');
+  if (!membership(box.id, targetId)) {
+    throw new HttpError(404, 'Участник не найден в этой коробке');
+  }
+
+  db.prepare(
+    'INSERT OR IGNORE INTO box_organizers (box_id, user_id, added_at) VALUES (?, ?, ?)',
+  ).run(box.id, targetId, nowIso());
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function removeOrganizer(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  const targetId = Number(ctx.params.userId);
+  if (targetId === box.organizer_id) {
+    throw new HttpError(409, 'Нельзя снять с роли создателя коробки');
+  }
+
+  db.prepare('DELETE FROM box_organizers WHERE box_id = ? AND user_id = ?').run(box.id, targetId);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+function exclusionPair(body) {
+  const aId = Number(body.aId);
+  const bId = Number(body.bId);
+  if (!Number.isInteger(aId) || !Number.isInteger(bId) || aId === bId) {
+    throw new HttpError(400, 'Выберите двух разных участников');
+  }
+  return aId < bId ? [aId, bId] : [bId, aId];
+}
+
+async function addExclusion(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'Исключения можно менять только до жеребьёвки');
+  }
+
+  const [aId, bId] = exclusionPair(ctx.body);
+  if (!membership(box.id, aId) || !membership(box.id, bId)) {
+    throw new HttpError(404, 'Оба участника должны быть в коробке');
+  }
+
+  db.prepare(
+    `INSERT OR IGNORE INTO exclusions (box_id, user_a_id, user_b_id, created_at)
+     VALUES (?, ?, ?, ?)`,
+  ).run(box.id, aId, bId, nowIso());
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+async function removeExclusion(ctx) {
+  const user = requireUser(ctx);
+  const box = requireManager(ctx.params.id, user);
+  if (box.state !== 'collecting') {
+    throw new HttpError(409, 'Исключения можно менять только до жеребьёвки');
+  }
+
+  const aId = Number(ctx.params.aId);
+  const bId = Number(ctx.params.bId);
+  if (!Number.isInteger(aId) || !Number.isInteger(bId) || aId === bId) {
+    throw new HttpError(400, 'Некорректная пара участников');
+  }
+  const [first, second] = aId < bId ? [aId, bId] : [bId, aId];
+
+  db.prepare(
+    'DELETE FROM exclusions WHERE box_id = ? AND user_a_id = ? AND user_b_id = ?',
+  ).run(box.id, first, second);
   sendJson(ctx.res, 200, boxView(box.id, user));
 }
 
@@ -680,6 +898,26 @@ const routes = [
     pattern: /^\/api\/boxes\/(?<id>\d+)\/regenerate-code$/,
     handler: regenerateCode,
   },
+  {
+    method: 'POST',
+    pattern: /^\/api\/boxes\/(?<id>\d+)\/organizers$/,
+    handler: addOrganizer,
+  },
+  {
+    method: 'DELETE',
+    pattern: /^\/api\/boxes\/(?<id>\d+)\/organizers\/(?<userId>\d+)$/,
+    handler: removeOrganizer,
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/boxes\/(?<id>\d+)\/exclusions$/,
+    handler: addExclusion,
+  },
+  {
+    method: 'DELETE',
+    pattern: /^\/api\/boxes\/(?<id>\d+)\/exclusions\/(?<aId>\d+)\/(?<bId>\d+)$/,
+    handler: removeExclusion,
+  },
   { method: 'GET', pattern: /^\/api\/boxes\/(?<id>\d+)\/chat$/, handler: listChat },
   { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/chat$/, handler: sendChat },
   { method: 'GET', pattern: /^\/api\/admin\/overview$/, handler: adminOverview },
@@ -706,7 +944,7 @@ function securityHeaders(res) {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
   );
 }
 
@@ -843,6 +1081,20 @@ const server = http.createServer(async (req, res) => {
 });
 
 const { admin } = initDb();
+
+// Автожеребьёвка по дедлайну: раз в минуту закрываем просроченные коробки.
+function sweepDueDraws() {
+  try {
+    const drawn = runDueDraws();
+    if (drawn.length > 0) {
+      console.log(`[auto-draw] жеребьёвка по дедлайну: ${drawn.join(', ')}`);
+    }
+  } catch (error) {
+    console.error('[auto-draw]', error);
+  }
+}
+sweepDueDraws();
+setInterval(sweepDueDraws, 60 * 1000).unref();
 
 setInterval(() => {
   db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso());

@@ -9,8 +9,8 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test tests/ && node scripts/smoke-test.js && node scripts/security-test.js",
-    "test:unit": "node --test tests/",
+    "test": "node --test tests/*.test.js && node scripts/smoke-test.js && node scripts/security-test.js",
+    "test:unit": "node --test tests/*.test.js",
     "test:smoke": "node scripts/smoke-test.js",
     "test:security": "node scripts/security-test.js",
     "backup": "node scripts/backup.js"

@@ -15,6 +15,14 @@ WORKDIR /app
 # Владелец — штатный пользователь `node`, поэтому не нужен chown -R.
 COPY --chown=node:node . .
 
+# rsync/ssh нужны сервису бэкапов для копирования снимка на другой хост.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends rsync openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /home/node/.ssh \
+    && chown node:node /home/node/.ssh \
+    && chmod 700 /home/node/.ssh
+
 # Каталог для базы и admin-credentials.txt.
 RUN mkdir -p /data && chown node:node /data
 

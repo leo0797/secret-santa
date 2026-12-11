@@ -12,6 +12,7 @@ const {
   hashPassword,
   hashPasswordSync,
   verifyPassword,
+  generatePassword,
   randomToken,
   hashToken,
   sessionCookie,
@@ -180,7 +181,7 @@ function currentUser(req) {
   const tokenHash = hashToken(token);
   const row = db
     .prepare(
-      `SELECT u.id, u.login, u.name, u.role, s.expires_at
+      `SELECT u.id, u.login, u.name, u.role, u.blocked, s.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`,
     )
@@ -189,6 +190,11 @@ function currentUser(req) {
   if (!row) return null;
   if (new Date(row.expires_at).getTime() <= Date.now()) {
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  if (row.blocked) {
+    // Блокировка действует мгновенно: все сессии заблокированного удаляются.
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
     return null;
   }
 
@@ -236,6 +242,7 @@ function summaryFromRow(row, userId) {
     state: row.state,
     budget: row.budget,
     autoDraw: Boolean(row.auto_draw),
+    noMutualPairs: Boolean(row.no_mutual_pairs),
     organizer: { id: row.organizer_id, name: row.organizer_name },
     memberCount: row.member_count,
     confirmedCount: row.confirmed_count,
@@ -310,13 +317,26 @@ function boxView(boxId, user) {
   const wishCount = members.filter((member) => member.wish.trim()).length;
   const allHaveWishes = members.length > 0 && wishCount === members.length;
   const allConfirmed = allHaveWishes && confirmedCount === members.length;
+  const noMutualPairs = Boolean(box.no_mutual_pairs);
   const canDraw =
-    canManage && box.state === 'collecting' && members.length >= 2 && allHaveWishes;
+    canManage &&
+    box.state === 'collecting' &&
+    members.length >= 2 &&
+    allHaveWishes &&
+    (!noMutualPairs || members.length >= 3);
+  const missingWishes = canManage
+    ? members
+        .filter((member) => !member.wish.trim())
+        .map((member) => ({ id: member.user_id, name: member.name }))
+    : null;
 
   let drawBlockReason = '';
   if (box.state !== 'collecting') drawBlockReason = 'Жеребьёвка уже проведена';
   else if (members.length < 2) drawBlockReason = 'Нужно минимум два участника';
   else if (!allHaveWishes) drawBlockReason = 'Не все участники указали желания';
+  else if (noMutualPairs && members.length < 3) {
+    drawBlockReason = 'Для запрета взаимных пар нужно минимум три участника';
+  }
 
   let assigned = null;
   if (box.state === 'drawn' && myMembership && myMembership.assigned_to) {
@@ -341,6 +361,7 @@ function boxView(boxId, user) {
       state: box.state,
       budget: box.budget,
       autoDraw: Boolean(box.auto_draw),
+      noMutualPairs,
       organizer: { id: box.organizer_id, name: box.organizer_name },
       organizers: managers.map((manager) => ({
         id: manager.id,
@@ -368,6 +389,8 @@ function boxView(boxId, user) {
       wishlist: myMembership ? wishlistFromDb(myMembership.wishlist) : [],
       wishUpdatedAt: myMembership ? myMembership.wish_updated_at || null : null,
       confirmed: Boolean(myMembership && myMembership.confirmed),
+      giftBought: Boolean(myMembership && myMembership.gift_bought),
+      giftDelivered: Boolean(myMembership && myMembership.gift_delivered),
       assigned,
       chats: myMembership ? chat.listChats(boxId, user.id) : [],
     },
@@ -385,6 +408,15 @@ function boxView(boxId, user) {
       ? members
           .filter((member) => !member.confirmed)
           .map((member) => ({ id: member.user_id, name: member.name }))
+      : null,
+    missingWishes,
+    // Приватность: организатор видит только общие счётчики, не кто именно отметил.
+    giftStats: canManage
+      ? {
+          bought: members.filter((member) => member.gift_bought).length,
+          delivered: members.filter((member) => member.gift_delivered).length,
+          total: members.length,
+        }
       : null,
     exclusions: canManage ? listExclusions(boxId) : null,
     assignments: canManage && box.state === 'drawn' ? getPlainAssignments(boxId) : null,
@@ -442,7 +474,7 @@ async function login(ctx) {
   assertLoginAllowed(key);
 
   const row = db
-    .prepare('SELECT id, login, name, role, password_hash, salt FROM users WHERE login = ?')
+    .prepare('SELECT id, login, name, role, blocked, password_hash, salt FROM users WHERE login = ?')
     .get(loginName);
 
   // Сравнение с «пустышкой» выравнивает время ответа: нельзя понять, существует ли логин.
@@ -456,6 +488,9 @@ async function login(ctx) {
   if (!row || !passwordOk) {
     noteLoginFailure(key);
     throw new HttpError(401, 'Неверный логин или пароль');
+  }
+  if (row.blocked) {
+    throw new HttpError(403, 'Аккаунт заблокирован администратором');
   }
 
   loginAttempts.delete(key);
@@ -474,6 +509,34 @@ async function logout(ctx) {
 
 async function me(ctx) {
   sendJson(ctx.res, 200, { user: ctx.user });
+}
+
+async function changePassword(ctx) {
+  const user = requireUser(ctx);
+  const current = typeof ctx.body.currentPassword === 'string' ? ctx.body.currentPassword : '';
+  const next = typeof ctx.body.newPassword === 'string' ? ctx.body.newPassword : '';
+  if (next.length < 6) throw new HttpError(400, 'Новый пароль должен быть не короче 6 символов');
+  if (next.length > 200) throw new HttpError(400, 'Новый пароль слишком длинный');
+  if (current === next) throw new HttpError(400, 'Новый пароль должен отличаться от текущего');
+
+  const row = db
+    .prepare('SELECT password_hash, salt FROM users WHERE id = ?')
+    .get(user.id);
+  if (!row || !(await verifyPassword(current, row.salt, row.password_hash))) {
+    throw new HttpError(400, 'Текущий пароль указан неверно');
+  }
+
+  const { salt, hash } = await hashPassword(next);
+  tx(() => {
+    db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').run(hash, salt, user.id);
+    // Остальные устройства разлогиниваем, текущую сессию оставляем.
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(
+      user.id,
+      ctx.req.sessionTokenHash || '',
+    );
+  });
+
+  sendJson(ctx.res, 200, { ok: true });
 }
 
 async function getBoxes(ctx) {
@@ -594,6 +657,13 @@ async function updateBox(ctx) {
     updates.push('auto_draw = ?');
     values.push(ctx.body.autoDraw ? 1 : 0);
   }
+  if (ctx.body.noMutualPairs !== undefined) {
+    if (box.state !== 'collecting') {
+      throw new HttpError(409, 'Запрет взаимных пар можно менять только до жеребьёвки');
+    }
+    updates.push('no_mutual_pairs = ?');
+    values.push(ctx.body.noMutualPairs ? 1 : 0);
+  }
   if (ctx.body.registrationDeadline !== undefined) {
     updates.push('registration_deadline = ?');
     values.push(optionalDate(ctx.body.registrationDeadline, 'Регистрация до'));
@@ -681,6 +751,35 @@ async function draw(ctx) {
   const user = requireUser(ctx);
   const box = requireManager(ctx.params.id, user);
   drawAssignments(box.id);
+  sendJson(ctx.res, 200, boxView(box.id, user));
+}
+
+/**
+ * Приватные отметки участника о своём подарке. Другим участникам они не видны,
+ * организатор получает только обезличенные счётчики.
+ */
+async function updateGift(ctx) {
+  const user = requireUser(ctx);
+  const box = getBox(ctx.params.id);
+  if (!box) throw new HttpError(404, 'Коробка не найдена');
+  const member = membership(box.id, user.id);
+  if (!member) throw new HttpError(403, 'Вы не участвуете в этой коробке');
+  if (box.state !== 'drawn') {
+    throw new HttpError(409, 'Отметки о подарке доступны после жеребьёвки');
+  }
+
+  let bought = ctx.body.bought === undefined ? member.gift_bought : ctx.body.bought ? 1 : 0;
+  let delivered =
+    ctx.body.delivered === undefined ? member.gift_delivered : ctx.body.delivered ? 1 : 0;
+  // Логика отметок: нельзя вручить некупленный подарок.
+  if (delivered) bought = 1;
+  if (!bought) delivered = 0;
+
+  db.prepare(
+    `UPDATE memberships SET gift_bought = ?, gift_delivered = ?, gift_updated_at = ?
+     WHERE box_id = ? AND user_id = ?`,
+  ).run(bought, delivered, nowIso(), box.id, user.id);
+
   sendJson(ctx.res, 200, boxView(box.id, user));
 }
 
@@ -840,9 +939,36 @@ async function sendChat(ctx) {
   });
 }
 
-async function adminOverview(ctx) {
+function requireAdmin(ctx) {
   const user = requireUser(ctx);
   if (user.role !== 'admin') throw new HttpError(403, 'Доступно только администратору');
+  return user;
+}
+
+function adminUsers() {
+  return db
+    .prepare(
+      `SELECT u.id, u.login, u.name, u.role, u.blocked, u.created_at,
+         (SELECT COUNT(*) FROM boxes b WHERE b.organizer_id = u.id) AS box_count,
+         (SELECT COUNT(*) FROM memberships m WHERE m.user_id = u.id) AS membership_count
+       FROM users u
+       ORDER BY u.created_at ASC, u.id ASC`,
+    )
+    .all()
+    .map((row) => ({
+      id: row.id,
+      login: row.login,
+      name: row.name,
+      role: row.role,
+      blocked: Boolean(row.blocked),
+      createdAt: row.created_at,
+      boxCount: row.box_count,
+      membershipCount: row.membership_count,
+    }));
+}
+
+async function adminOverview(ctx) {
+  const user = requireAdmin(ctx);
 
   const boxes = db
     .prepare(
@@ -858,15 +984,80 @@ async function adminOverview(ctx) {
 
   const stats = {
     users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
+    blocked: db.prepare('SELECT COUNT(*) AS n FROM users WHERE blocked = 1').get().n,
     boxes: boxes.length,
     drawn: boxes.filter((box) => box.state === 'drawn').length,
     participants: db.prepare('SELECT COUNT(*) AS n FROM memberships').get().n,
+    giftsBought: db.prepare('SELECT COUNT(*) AS n FROM memberships WHERE gift_bought = 1').get().n,
+    giftsDelivered: db
+      .prepare('SELECT COUNT(*) AS n FROM memberships WHERE gift_delivered = 1')
+      .get().n,
   };
 
   sendJson(ctx.res, 200, {
     boxes: boxes.map((row) => summaryFromRow(row, user.id)),
+    users: adminUsers(),
     stats,
   });
+}
+
+async function adminResetPassword(ctx) {
+  const admin = requireAdmin(ctx);
+  const targetId = Number(ctx.params.userId);
+  const target = db
+    .prepare('SELECT id, login, role FROM users WHERE id = ?')
+    .get(targetId);
+  if (!target) throw new HttpError(404, 'Пользователь не найден');
+  if (target.id === admin.id) {
+    throw new HttpError(409, 'Свой пароль меняйте в профиле');
+  }
+
+  const tempPassword = generatePassword(14);
+  const { salt, hash } = await hashPassword(tempPassword);
+  tx(() => {
+    db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').run(
+      hash,
+      salt,
+      target.id,
+    );
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+  });
+
+  sendJson(ctx.res, 200, { login: target.login, tempPassword });
+}
+
+async function adminBlockUser(ctx) {
+  const admin = requireAdmin(ctx);
+  const targetId = Number(ctx.params.userId);
+  const target = db.prepare('SELECT id, blocked FROM users WHERE id = ?').get(targetId);
+  if (!target) throw new HttpError(404, 'Пользователь не найден');
+  if (target.id === admin.id) {
+    throw new HttpError(409, 'Нельзя заблокировать собственный аккаунт');
+  }
+
+  const blocked = ctx.body.blocked === undefined ? !target.blocked : Boolean(ctx.body.blocked);
+  tx(() => {
+    db.prepare('UPDATE users SET blocked = ? WHERE id = ?').run(blocked ? 1 : 0, target.id);
+    if (blocked) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+  });
+
+  sendJson(ctx.res, 200, { ok: true, blocked });
+}
+
+async function adminDeleteUser(ctx) {
+  const admin = requireAdmin(ctx);
+  const targetId = Number(ctx.params.userId);
+  const target = db
+    .prepare('SELECT id, login, role FROM users WHERE id = ?')
+    .get(targetId);
+  if (!target) throw new HttpError(404, 'Пользователь не найден');
+  if (target.id === admin.id) {
+    throw new HttpError(409, 'Нельзя удалить собственный аккаунт');
+  }
+
+  // Каскад удалит сессии, участия, чат и коробки, созданные этим пользователем.
+  db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+  sendJson(ctx.res, 200, { ok: true });
 }
 
 /* ------------------------------------------------------------------ */
@@ -878,6 +1069,7 @@ const routes = [
   { method: 'POST', pattern: /^\/api\/login$/, handler: login },
   { method: 'POST', pattern: /^\/api\/logout$/, handler: logout },
   { method: 'GET', pattern: /^\/api\/me$/, handler: me },
+  { method: 'POST', pattern: /^\/api\/me\/password$/, handler: changePassword },
   { method: 'GET', pattern: /^\/api\/boxes$/, handler: getBoxes },
   { method: 'POST', pattern: /^\/api\/boxes$/, handler: createBox },
   { method: 'POST', pattern: /^\/api\/boxes\/join$/, handler: joinBox },
@@ -887,6 +1079,7 @@ const routes = [
   { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/wish$/, handler: saveWish },
   { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/confirm$/, handler: confirmWish },
   { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/draw$/, handler: draw },
+  { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/gift$/, handler: updateGift },
   { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/leave$/, handler: leaveBox },
   {
     method: 'DELETE',
@@ -921,6 +1114,21 @@ const routes = [
   { method: 'GET', pattern: /^\/api\/boxes\/(?<id>\d+)\/chat$/, handler: listChat },
   { method: 'POST', pattern: /^\/api\/boxes\/(?<id>\d+)\/chat$/, handler: sendChat },
   { method: 'GET', pattern: /^\/api\/admin\/overview$/, handler: adminOverview },
+  {
+    method: 'POST',
+    pattern: /^\/api\/admin\/users\/(?<userId>\d+)\/block$/,
+    handler: adminBlockUser,
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/admin\/users\/(?<userId>\d+)\/reset-password$/,
+    handler: adminResetPassword,
+  },
+  {
+    method: 'DELETE',
+    pattern: /^\/api\/admin\/users\/(?<userId>\d+)$/,
+    handler: adminDeleteUser,
+  },
 ];
 
 const MIME_TYPES = {

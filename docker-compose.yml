@@ -56,6 +56,9 @@ services:
       SANTA_BACKUP_DIR: /data/backups
       SANTA_BACKUP_KEEP: ${SANTA_BACKUP_KEEP:-14}
       SANTA_BACKUP_INTERVAL_HOURS: ${SANTA_BACKUP_INTERVAL_HOURS:-24}
+      # Необязательно: копия снимка на другой хост, например backup@backup.example:/srv/santa
+      SANTA_BACKUP_REMOTE: ${SANTA_BACKUP_REMOTE:-}
+      SANTA_BACKUP_TRANSFER: ${SANTA_BACKUP_TRANSFER:-auto}
 
     # У образа есть healthcheck для веб-порта — резервному процессу он не подходит.
     healthcheck:
@@ -63,6 +66,9 @@ services:
 
     volumes:
       - santa-data:/data
+      # Для удалённого копирования по SSH смонтируйте ключ (только чтение).
+      # Монтируем сам файл, а не весь каталог: контейнеру нужно дописывать known_hosts.
+      # - ${HOME}/.ssh/id_ed25519:/home/node/.ssh/id_ed25519:ro
 
 volumes:
   santa-data:

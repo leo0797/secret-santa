@@ -382,6 +382,111 @@ async function run() {
     result = await organizer.request('DELETE', `/api/boxes/${boxId}`);
     check('организатор удаляет свою коробку', result.status === 200);
 
+    console.log('\nЗапрет взаимных пар и отметки о подарке');
+    result = await organizer.request('POST', '/api/boxes', {
+      name: 'Без взаимных пар',
+      autoDraw: false,
+    });
+    const box3 = result.data.box.id;
+    const code3 = result.data.box.code;
+    await alice.request('POST', '/api/boxes/join', { code: code3 });
+    await bob.request('POST', '/api/boxes/join', { code: code3 });
+    await carol.request('POST', '/api/boxes/join', { code: code3 });
+
+    result = await organizer.request('PATCH', `/api/boxes/${box3}`, { noMutualPairs: true });
+    check(
+      'запрет взаимных пар сохраняется',
+      result.status === 200 && result.data.box.noMutualPairs === true,
+    );
+
+    await organizer.request('POST', `/api/boxes/${box3}/wish`, { wish: 'Плед' });
+    await alice.request('POST', `/api/boxes/${box3}/wish`, { wish: 'Книга' });
+    await bob.request('POST', `/api/boxes/${box3}/wish`, { wish: 'Кружка' });
+    await carol.request('POST', `/api/boxes/${box3}/wish`, { wish: 'Свеча' });
+
+    result = await organizer.request('POST', `/api/boxes/${box3}/draw`, {});
+    const pairs = (result.data.assignments || []).map((pair) => `${pair.santaId}>${pair.wardId}`);
+    const reversed = (result.data.assignments || []).some((pair) =>
+      (result.data.assignments || []).some(
+        (other) => other.santaId === pair.wardId && other.wardId === pair.santaId,
+      ),
+    );
+    check(
+      'жеребьёвка без взаимных пар проходит',
+      result.status === 200 && pairs.length === 4 && !reversed,
+    );
+
+    result = await alice.request('POST', `/api/boxes/${box3}/gift`, { bought: true });
+    check('участник отмечает подарок купленным', result.status === 200 && result.data.me.giftBought);
+
+    result = await organizer.request('GET', `/api/boxes/${box3}`);
+    check(
+      'организатор видит только обезличенный счётчик',
+      result.data.giftStats.bought === 1 && result.data.giftStats.delivered === 0,
+    );
+
+    result = await alice.request('POST', `/api/boxes/${box3}/gift`, {
+      bought: true,
+      delivered: true,
+    });
+    check('отметка «вручил» сохраняется', result.data.me.giftDelivered === true);
+
+    console.log('\nСмена пароля');
+    result = await alice.request('POST', '/api/me/password', {
+      currentPassword: 'wrong-password',
+      newPassword: 'new-secret-1',
+    });
+    check('неверный текущий пароль не принимается', result.status === 400);
+
+    result = await alice.request('POST', '/api/me/password', {
+      currentPassword: 'secret123',
+      newPassword: 'new-secret-1',
+    });
+    check('пароль меняется из профиля', result.status === 200);
+
+    result = await makeClient().login('alice', 'secret123');
+    check('старый пароль больше не работает', result.status === 401);
+    result = await makeClient().login('alice', 'new-secret-1');
+    check('вход с новым паролем работает', result.status === 200);
+
+    console.log('\nАдмин: пользователи');
+    result = await admin.request('GET', '/api/admin/overview');
+    const aliceUser = (result.data.users || []).find((user) => user.login === 'alice');
+    check(
+      'админ видит список пользователей',
+      result.status === 200 && Boolean(aliceUser) && result.data.stats.users >= 5,
+    );
+
+    result = await admin.request('POST', `/api/admin/users/${bobId2}/block`, { blocked: true });
+    check('админ блокирует пользователя', result.status === 200 && result.data.blocked === true);
+    result = await bob.request('GET', '/api/boxes');
+    check('заблокированный пользователь разлогинен', result.status === 401);
+    result = await makeClient().login('bob', 'secret123');
+    check('заблокированный не может войти', result.status === 403);
+
+    await admin.request('POST', `/api/admin/users/${bobId2}/block`, { blocked: false });
+    result = await makeClient().login('bob', 'secret123');
+    check('разблокированный снова входит', result.status === 200);
+
+    const carolId = (await admin.request('GET', '/api/admin/overview')).data.users.find(
+      (user) => user.login === 'carol',
+    ).id;
+    result = await admin.request('POST', `/api/admin/users/${carolId}/reset-password`, {});
+    check(
+      'админ выдаёт временный пароль',
+      result.status === 200 && typeof result.data.tempPassword === 'string',
+    );
+    result = await makeClient().login('carol', result.data.tempPassword);
+    check('временный пароль работает', result.status === 200);
+
+    const daveId = (await admin.request('GET', '/api/admin/overview')).data.users.find(
+      (user) => user.login === 'dave',
+    ).id;
+    result = await admin.request('DELETE', `/api/admin/users/${daveId}`);
+    check('админ удаляет аккаунт', result.status === 200);
+    result = await latecomer.request('GET', '/api/boxes');
+    check('удалённый пользователь теряет сессию', result.status === 401);
+
     result = await alice.request('POST', '/api/logout', {});
     check('выход из аккаунта', result.status === 200);
     result = await alice.request('GET', '/api/boxes');

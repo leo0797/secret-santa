@@ -213,10 +213,23 @@ ensure_base_deps() {
     done
     return 0
   fi
+  # На большинстве серверов curl/tar и корневые сертификаты уже есть. Не трогаем
+  # пакетный менеджер зря: apt при установке пытается донастроить все «висящие»
+  # пакеты (например, grub-pc без выбранного диска) и заваливает вывод ошибками
+  # dpkg, хотя к Тайному Санте они отношения не имеют.
+  if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 \
+     && { [ -f /etc/ssl/certs/ca-certificates.crt ] || [ -f /etc/pki/tls/certs/ca-bundle.crt ]; }; then
+    ok "Базовые пакеты уже установлены"
+    return 0
+  fi
   if [ "$PM" = apt ]; then
     run_sudo apt-get update -qq || warn "apt-get update завершился с ошибкой"
   fi
-  pkg_install ca-certificates curl tar || true
+  if ! pkg_install ca-certificates curl tar; then
+    warn "Не удалось доустановить пакеты."
+    warn "Если dpkg просит настроить пакет (например, grub-pc), выполните:"
+    warn "  sudo DEBIAN_FRONTEND=dialog dpkg --configure -a"
+  fi
   command -v curl >/dev/null 2>&1 || die "Не удалось установить curl"
   command -v tar  >/dev/null 2>&1 || die "Не удалось установить tar"
 }
@@ -521,10 +534,22 @@ wait_ready() {
   if [ "$DRY_RUN" = 1 ]; then return 0; fi
   info "Жду, пока сайт ответит..."
   local i code
+  # Приложение проверяет Host по SANTA_ALLOWED_HOSTS. Прямой запрос на
+  # 127.0.0.1 без нужного Host получает 403 — это не ошибка сайта, а защита.
+  # Поэтому health-check идёт с тем же Host, что и реальный домен.
   for i in $(seq 1 60); do
-    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${HOST_PORT}/" 2>/dev/null || true)"
+    if [ -n "$DOMAIN" ]; then
+      code="$(curl -s -o /dev/null -H "Host: $DOMAIN" -w '%{http_code}' "http://127.0.0.1:${HOST_PORT}/" 2>/dev/null || true)"
+    else
+      code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${HOST_PORT}/" 2>/dev/null || true)"
+    fi
     if [ -n "$code" ] && [ "$code" != "000" ] && [ "$code" -lt 500 ] 2>/dev/null; then
-      ok "Сайт отвечает (HTTP $code)"
+      if [ "$code" = "403" ]; then
+        warn "Сайт отвечает, но отклоняет Host $DOMAIN (HTTP 403)"
+        warn "Проверьте SANTA_ALLOWED_HOSTS в $INSTALL_DIR/.env"
+      else
+        ok "Сайт отвечает (HTTP $code)"
+      fi
       return 0
     fi
     sleep 1
